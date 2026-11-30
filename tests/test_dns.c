@@ -14,6 +14,10 @@ enum { DNS_POLL_MS = 20, DNS_HEADER_BYTES = 12, DNS_UDP_LIMIT = 512, DNS_RCODE_S
 static const char DNS_SERVFAIL[] = "servfail.example";
 static const char DNS_LOWERCASED[] = "the-question-of-this-name.comes-back-lowercased.so-it-never-matches.example";
 
+// DNS_ZONE_SERVFAIL, as a record's type, makes queries for its name fail as
+// DNS_SERVFAIL's do.
+enum { DNS_ZONE_SERVFAIL = 0 };
+
 typedef struct DnsZoneRecord {
     const char *name;
     DnsType type;
@@ -109,6 +113,7 @@ static String dns_answer(DnsServer *server, Arena *arena, String query, bool udp
         question = str_lower_ascii(arena, question); // modern-c: allow ascii-text
     }
     bool exists = false;
+    bool fails = str_equal(name, S(DNS_SERVFAIL));
     StringBuilder answers = str_builder_create(arena, 512);
     size_t answer_count = 0;
     for (size_t i = 0; i < server->record_count; i++) {
@@ -117,6 +122,7 @@ static String dns_answer(DnsServer *server, Arena *arena, String query, bool udp
             continue;
         }
         exists = true;
+        fails = fails || record->type == DNS_ZONE_SERVFAIL;
         if ((size_t)record->type == type) {
             // A pointer to the question's name, class IN, a TTL of 300 s.
             str_builder_append(&answers, (String){ "\xC0\x0C", 2 });
@@ -127,7 +133,7 @@ static String dns_answer(DnsServer *server, Arena *arena, String query, bool udp
             answer_count++;
         }
     }
-    int rcode = str_equal(name, S(DNS_SERVFAIL)) ? DNS_RCODE_SERVFAIL : exists ? 0 : DNS_RCODE_NXDOMAIN;
+    int rcode = fails ? DNS_RCODE_SERVFAIL : exists ? 0 : DNS_RCODE_NXDOMAIN;
     bool truncated = udp && DNS_HEADER_BYTES + question.len + answers.len > DNS_UDP_LIMIT;
     StringBuilder reply = str_builder_create(arena, DNS_HEADER_BYTES + question.len + answers.len);
     str_builder_append(&reply, str_slice(query, 0, 2));
