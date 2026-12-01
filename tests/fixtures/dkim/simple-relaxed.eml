@@ -1,0 +1,17 @@
+DKIM-Signature: v=1; a=rsa-sha256; c=simple/relaxed;
+ d=football.example.com; i=@football.example.com; q=dns/txt; s=test;
+ t=1794908494; h=from : to : subject : date;
+ bh=sTT02lKuPAH1nGYBiIjR27DGuCuXdYrdO56uQNzQX+8=;
+ b=am6G5gJk80DOAzwJCUk/Tm5+DZ8SFGhOY/en/ZokABPsz0sT+eXdF4Ms17iLjqncCrETj
+ RPTEYjMD7hDu0lxTA22kYhtHjDaXPZoDry8A9o416ApUav5OwZBBAYMPM4P68bhfkBqLVHB
+ nUujpUdEHcFvteaK6+LTkjgLLNx3YT0=
+From: Joe SixPack <joe@football.example.com>
+To: Suzie Q <suzie@shopping.example.net>
+Subject:  Is   dinner	 ready? 
+Date: Fri, 11 Jul 2003 21:00:37 -0700 (PDT)
+
+Hi.  
+
+We lost  the game. 	
+
+
