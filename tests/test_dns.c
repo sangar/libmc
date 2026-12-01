@@ -16,7 +16,7 @@ static const char DNS_LOWERCASED[] = "the-question-of-this-name.comes-back-lower
 
 // DNS_ZONE_SERVFAIL, as a record's type, makes queries for its name fail as
 // DNS_SERVFAIL's do.
-enum { DNS_ZONE_SERVFAIL = 0 };
+static const DnsType DNS_ZONE_SERVFAIL = 0;
 
 typedef struct DnsZoneRecord {
     const char *name;
