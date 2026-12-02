@@ -352,6 +352,124 @@ static void processes_stream_with_deadline_and_cancellation(Test *test)
     arena_destroy(scratch);
 }
 
+typedef struct {
+    StringBuilder out;
+    StringBuilder errors;
+} SplitOutput;
+
+static void process_collect_stdout(void *context, String bytes)
+{
+    str_builder_append(&((SplitOutput *)context)->out, bytes);
+}
+
+static void process_collect_stderr(void *context, String bytes)
+{
+    str_builder_append(&((SplitOutput *)context)->errors, bytes);
+}
+
+static void processes_stream_input_directory_and_stderr(Test *test)
+{
+    Arena *a = test->arena;
+    Arena *scratch = arena_create(0);
+    Err err = {0};
+    ProcessResult result;
+    StringBuilder output = str_builder_create(a, 64);
+    const char *const cat[] = {"cat"};
+    ProcessStreamOptions options = {.timeout_ms = 5000, .sink = process_collect_output, .context = &output,
+                                    .stdin_text = S("fed in")};
+    test_check(test, process_run_stream(scratch, strlist_of(a, countof(cat), cat), options, &result, &err) == ERR_OK,
+               "stream a child that reads its input");
+    test_check_str(test, str_builder_finish(&output), S("fed in"), "stdin_text reaches the child");
+
+    SplitOutput split = {.out = str_builder_create(a, 64), .errors = str_builder_create(a, 64)};
+    const char *const both[] = {"sh", "-c", "printf out; printf err >&2; printf more"};
+    options = (ProcessStreamOptions){.timeout_ms = 5000, .sink = process_collect_stdout,
+                                     .stderr_sink = process_collect_stderr, .context = &split};
+    test_check(test, process_run_stream(scratch, strlist_of(a, countof(both), both), options, &result, &err) == ERR_OK,
+               "stream stdout and stderr apart");
+    test_check_str(test, str_builder_finish(&split.out), S("outmore"), "stdout reaches its sink");
+    test_check_str(test, str_builder_finish(&split.errors), S("err"), "stderr reaches its own sink");
+
+    String dir;
+    test_check(test, dir_create_temp(a, S("mc-test-"), &dir, &err) == ERR_OK, "create a temp dir");
+    test_check(test, file_write_atomic(path_join(a, dir, S("marker")), S("here"), 0644, &err) == ERR_OK,
+               "write a file in it");
+    output = str_builder_create(a, 64);
+    const char *const read_marker[] = {"cat", "marker"};
+    options = (ProcessStreamOptions){.timeout_ms = 5000, .sink = process_collect_output, .context = &output, .cwd = dir};
+    test_check(test, process_run_stream(scratch, strlist_of(a, countof(read_marker), read_marker), options, &result, &err) ==
+                   ERR_OK, "stream a child in another directory");
+    test_check_str(test, str_builder_finish(&output), S("here"), "the child starts in cwd");
+    options.cwd = path_join(a, dir, S("missing"));
+    test_check(test, process_run_stream(scratch, strlist_of(a, countof(read_marker), read_marker), options, &result, &err) ==
+                   ERR_NOT_FOUND, "a missing cwd is ERR_NOT_FOUND");
+    test_check(test, dir_remove_all(dir, &err) == ERR_OK, "clean up");
+    arena_destroy(scratch);
+}
+
+static void process_pipes_talk_line_by_line(Test *test)
+{
+    Arena *a = test->arena;
+    Err err = {0};
+    String line;
+    ProcessPipe *process;
+    const char *const echo[] = {"sh", "-c", "while read l; do echo \"got:$l\"; done"};
+    test_check(test, process_spawn_pipe(a, strlist_of(a, countof(echo), echo), S(""), (StringList){0}, &process, &err) ==
+                   ERR_OK, "spawn a child on pipes");
+    test_check(test, process_pipe_write(process, S("one\ntwo\nthree\n"), 5000, &err) == ERR_OK, "write three lines");
+    const char *const expected[] = {"got:one", "got:two", "got:three"};
+    for (size_t i = 0; i < countof(expected); i++) {
+        test_check(test, process_pipe_read_line(process, a, 5000, 1024, &line, &err) == ERR_OK, "read a reply");
+        test_check_str(test, line, S(expected[i]), "replies come back in order without the newline");
+    }
+    test_check(test, process_pipe_read_line(process, a, 50, 1024, &line, &err) == ERR_TIMEOUT,
+               "no line within the timeout is ERR_TIMEOUT");
+    process_pipe_close(process);
+
+    const char *const finishing[] = {"sh", "-c", "printf par; sleep 0.3; printf 'tial\\nlast'"};
+    test_check(test, process_spawn_pipe(a, strlist_of(a, countof(finishing), finishing), S(""), (StringList){0},
+                                        &process, &err) == ERR_OK, "spawn a child that ends");
+    test_check(test, process_pipe_read_line(process, a, 50, 1024, &line, &err) == ERR_TIMEOUT,
+               "a partial line waits for its newline");
+    test_check(test, process_pipe_read_line(process, a, 5000, 1024, &line, &err) == ERR_OK, "read the line");
+    test_check_str(test, line, S("partial"), "the partial line survives the timeout");
+    test_check(test, process_pipe_read_line(process, a, 5000, 1024, &line, &err) == ERR_OK, "read the last line");
+    test_check_str(test, line, S("last"), "a last line without a newline is returned");
+    test_check(test, process_pipe_read_line(process, a, 5000, 1024, &line, &err) == ERR_NOT_FOUND,
+               "the end of output is ERR_NOT_FOUND");
+    int exit_code = -1;
+    int signal_number = 0;
+    int64_t started = clock_monotonic_ns();
+    while (!process_pipe_reap(process, &exit_code, &signal_number) && clock_monotonic_ns() - started < 5LL * NS_PER_SECOND) {
+        clock_sleep_ms(5);
+    }
+    test_check(test, exit_code == 0 && signal_number == 0, "reap reports the exit");
+    // The suite may inherit SIGPIPE ignored, as GitHub Actions does; the default would end the process.
+    void (*inherited)(int) = signal(SIGPIPE, SIG_DFL);
+    test_check(test, process_pipe_write(process, S("anyone?\n"), 1000, &err) != ERR_OK,
+               "writing to a child that is gone is an error, not a SIGPIPE");
+    signal(SIGPIPE, inherited);
+    process_pipe_close(process);
+
+    const char *const long_line[] = {"sh", "-c", "head -c 100000 /dev/zero | tr '\\0' x; echo"};
+    test_check(test, process_spawn_pipe(a, strlist_of(a, countof(long_line), long_line), S(""), (StringList){0},
+                                        &process, &err) == ERR_OK, "spawn a child with a long line");
+    test_check(test, process_pipe_read_line(process, a, 5000, 1000, &line, &err) == ERR_PARSE,
+               "a line over max_line is ERR_PARSE");
+    process_pipe_close(process);
+
+    const char *const stubborn[] = {"sh", "-c", "trap '' TERM; sleep 100"};
+    test_check(test, process_spawn_pipe(a, strlist_of(a, countof(stubborn), stubborn), S(""), (StringList){0},
+                                        &process, &err) == ERR_OK, "spawn a child that ignores its input");
+    started = clock_monotonic_ns();
+    process_pipe_close(process);
+    test_check(test, clock_monotonic_ns() - started < 3LL * NS_PER_SECOND, "close kills it");
+
+    const char *const missing[] = {"mc-no-such-program"};
+    test_check(test, process_spawn_pipe(a, strlist_of(a, countof(missing), missing), S(""), (StringList){0}, &process,
+                                        &err) == ERR_NOT_FOUND, "a missing program is ERR_NOT_FOUND");
+}
+
 static void environment_reads_and_writes(Test *test)
 {
     Arena *a = test->arena;
@@ -1085,6 +1203,8 @@ const TestCase PLATFORM_TESTS[] = {
     { "processes_stream_more_than_a_pipe_holds", processes_stream_more_than_a_pipe_holds },
     { "processes_time_out_with_their_children", processes_time_out_with_their_children },
     { "processes_stream_with_deadline_and_cancellation", processes_stream_with_deadline_and_cancellation },
+    { "processes_stream_input_directory_and_stderr", processes_stream_input_directory_and_stderr },
+    { "process_pipes_talk_line_by_line", process_pipes_talk_line_by_line },
     { "environment_reads_and_writes", environment_reads_and_writes },
     { "processes_take_signals_and_limits", processes_take_signals_and_limits },
     { "threads_share_state_under_a_mutex", threads_share_state_under_a_mutex },

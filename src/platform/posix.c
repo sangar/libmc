@@ -1185,9 +1185,13 @@ static char **build_argv(Arena *arena, StringList argv)
     return items;
 }
 
-[[nodiscard]] static Error spawn_failed(Err *err, int rc, const char *program)
+[[nodiscard]] static Error spawn_failed(Err *err, int rc, const char *program, const char *cwd)
 {
-    return err_set(err, rc == ENOENT ? ERR_NOT_FOUND : ERR_PLATFORM, "run %s: %s", program, strerror(rc));
+    Error code = rc == ENOENT ? ERR_NOT_FOUND : ERR_PLATFORM;
+    if (cwd[0] != '\0') {
+        return err_set(err, code, "run %s in %s: %s", program, cwd, strerror(rc));
+    }
+    return err_set(err, code, "run %s: %s", program, strerror(rc));
 }
 
 typedef struct {
@@ -1244,6 +1248,7 @@ typedef struct {
     Cancel *cancel;
     int64_t deadline_ns;
     ProcessOutputSink sink;
+    ProcessOutputSink stderr_sink;
     void *context;
     pid_t leader; // Nonzero for streams that stop draining after this child exits.
 } ProcessPump;
@@ -1367,10 +1372,11 @@ typedef struct {
             ssize_t n = read(fds[i].fd, buffer, sizeof buffer);
             if (n > 0) {
                 Capture *capture = is_stdout ? out : errors;
+                ProcessOutputSink sink = is_stdout ? options.sink : options.stderr_sink;
                 if (capture) {
                     capture_append(arena, capture, buffer, (size_t)n);
-                } else if (options.sink) {
-                    options.sink(options.context, (String){buffer, (size_t)n});
+                } else if (sink) {
+                    sink(options.context, (String){buffer, (size_t)n});
                 }
             } else if (n == 0) {
                 close_if_open(is_stdout ? &stdout_fd : &stderr_fd);
@@ -1467,6 +1473,7 @@ static bool disable_sigpipe(int fd)
 #endif
 }
 
+// stderr_fd -1 sends the child's errors to the null device.
 [[nodiscard]] static int redirect_child(posix_spawn_file_actions_t *actions, int stdin_fd, int stdout_fd,
                                         int stderr_fd)
 {
@@ -1475,34 +1482,71 @@ static bool disable_sigpipe(int fd)
         rc = posix_spawn_file_actions_adddup2(actions, stdout_fd, STDOUT_FILENO);
     }
     if (rc == 0) {
-        rc = posix_spawn_file_actions_adddup2(actions, stderr_fd, STDERR_FILENO);
+        rc = stderr_fd >= 0 ? posix_spawn_file_actions_adddup2(actions, stderr_fd, STDERR_FILENO) :
+                              posix_spawn_file_actions_addopen(actions, STDERR_FILENO, "/dev/null", O_WRONLY, 0);
     }
     return rc;
 }
 
-// pump_without_sigpipe blocks SIGPIPE in this thread while pumping, so a child
-// that exits without reading its input cannot end this process, and discards
-// the SIGPIPE a failed write left pending. The rest of the process keeps its
-// own SIGPIPE handling.
+[[nodiscard]] static int start_in(posix_spawn_file_actions_t *actions, const char *cwd)
+{
+    if (cwd[0] == '\0') {
+        return 0;
+    }
+#if defined(__ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__) && __ENVIRONMENT_MAC_OS_X_VERSION_MIN_REQUIRED__ >= 260000
+    return posix_spawn_file_actions_addchdir(actions, cwd);
+#else
+    return posix_spawn_file_actions_addchdir_np(actions, cwd);
+#endif
+}
+
+// SigpipeHold blocks SIGPIPE in this thread while it writes to a child, so a
+// child that exits without reading its input cannot end this process, and
+// discards the SIGPIPE a failed write left pending. The rest of the process
+// keeps its own SIGPIPE handling.
+typedef struct {
+    sigset_t previous;
+    bool was_pending;
+} SigpipeHold;
+
+static sigset_t sigpipe_only(void)
+{
+    sigset_t set;
+    sigemptyset(&set);
+    sigaddset(&set, SIGPIPE);
+    return set;
+}
+
+static SigpipeHold sigpipe_hold(void)
+{
+    SigpipeHold hold;
+    sigset_t only = sigpipe_only();
+    pthread_sigmask(SIG_BLOCK, &only, &hold.previous);
+    sigset_t pending;
+    sigpending(&pending);
+    hold.was_pending = sigismember(&pending, SIGPIPE);
+    return hold;
+}
+
+static void sigpipe_release(SigpipeHold hold)
+{
+    sigset_t pending;
+    sigpending(&pending);
+    if (!hold.was_pending && sigismember(&pending, SIGPIPE)) {
+        sigset_t only = sigpipe_only();
+        int number;
+        sigwait(&only, &number);
+    }
+    pthread_sigmask(SIG_SETMASK, &hold.previous, nullptr);
+}
+
 [[nodiscard]] static Error pump_without_sigpipe(Arena *arena, int stdin_fd, String stdin_text, int stdout_fd,
                                                 int stderr_fd, ProcessPump options, Capture *out, Capture *errors,
                                                 bool *leader_done, Err *err)
 {
-    sigset_t sigpipe_only;
-    sigemptyset(&sigpipe_only);
-    sigaddset(&sigpipe_only, SIGPIPE);
-    sigset_t previous;
-    pthread_sigmask(SIG_BLOCK, &sigpipe_only, &previous);
-    sigset_t pending;
-    sigpending(&pending);
-    bool was_pending = sigismember(&pending, SIGPIPE);
+    SigpipeHold hold = sigpipe_hold();
     Error e = pump(arena, stdin_fd, stdin_text, stdout_fd, stderr_fd, options, out, errors, leader_done, err);
-    sigpending(&pending);
-    if (!was_pending && sigismember(&pending, SIGPIPE)) {
-        int number;
-        sigwait(&sigpipe_only, &number);
-    }
-    pthread_sigmask(SIG_SETMASK, &previous, nullptr);
+    sigpipe_release(hold);
     return e;
 }
 
@@ -1535,9 +1579,37 @@ Error process_run(Arena *arena, StringList argv, String stdin_text, ProcessResul
     return process_run_timeout(arena, argv, stdin_text, -1, result, err);
 }
 
+// spawn_piped starts the child with its standard streams on the given descriptors and returns 0 or an errno.
+[[nodiscard]] static int spawn_piped(pid_t *pid, char **items, char **child_env, const char *cwd, int stdin_fd,
+                                     int stdout_fd, int stderr_fd, short flags)
+{
+    posix_spawn_file_actions_t actions;
+    posix_spawnattr_t attributes;
+    int rc = posix_spawn_file_actions_init(&actions);
+    if (rc != 0) {
+        return rc;
+    }
+    rc = posix_spawnattr_init(&attributes);
+    if (rc == 0) {
+        rc = redirect_child(&actions, stdin_fd, stdout_fd, stderr_fd);
+        if (rc == 0) {
+            rc = start_in(&actions, cwd);
+        }
+        if (rc == 0) {
+            rc = default_signals(&attributes, flags);
+        }
+        if (rc == 0) {
+            rc = posix_spawnp(pid, items[0], &actions, &attributes, items, child_env);
+        }
+        posix_spawnattr_destroy(&attributes);
+    }
+    posix_spawn_file_actions_destroy(&actions);
+    return rc;
+}
+
 [[nodiscard]] static Error process_run_piped(Arena *arena, StringList argv, String stdin_text, int64_t timeout_ms,
-                                             ProcessPump options, bool stream, StringList env, ProcessResult *result,
-                                             Err *err)
+                                             ProcessPump options, bool stream, StringList env, String cwd,
+                                             ProcessResult *result, Err *err)
 {
     *result = (ProcessResult){ .stdout_text = S(""), .stderr_text = S("") };
     if (options.cancel && cancel_requested(options.cancel)) {
@@ -1549,13 +1621,14 @@ Error process_run(Arena *arena, StringList argv, String stdin_text, ProcessResul
     int in_pipe[2] = { -1, -1 };
     int out_pipe[2] = { -1, -1 };
     int err_pipe[2] = { -1, -1 };
-    if (!posix_open_pipe(in_pipe) || !posix_open_pipe(out_pipe) || (!stream && !posix_open_pipe(err_pipe))) {
+    bool merged = stream && !options.stderr_sink;
+    if (!posix_open_pipe(in_pipe) || !posix_open_pipe(out_pipe) || (!merged && !posix_open_pipe(err_pipe))) {
         Error e = posix_fail_errno(err, "pipe");
         close_pipe_pairs(in_pipe, out_pipe, err_pipe);
         return e;
     }
     if (!posix_make_nonblocking(in_pipe[1]) || !posix_make_nonblocking(out_pipe[0]) ||
-        (!stream && !posix_make_nonblocking(err_pipe[0])) || !disable_sigpipe(in_pipe[1])) {
+        (!merged && !posix_make_nonblocking(err_pipe[0])) || !disable_sigpipe(in_pipe[1])) {
         Error e = posix_fail_errno(err, "configure pipe");
         close_pipe_pairs(in_pipe, out_pipe, err_pipe);
         return e;
@@ -1564,24 +1637,10 @@ Error process_run(Arena *arena, StringList argv, String stdin_text, ProcessResul
     bool grouped = stream || timeout_ms >= 0;
     char **items = build_argv(arena, argv);
     char **child_env = env.count ? posix_build_environment(arena, env) : environ;
+    const char *cwd_path = cwd.len ? str_cstr(arena, cwd) : "";
     pid_t pid;
-    posix_spawn_file_actions_t actions;
-    posix_spawnattr_t attributes;
-    int rc = posix_spawn_file_actions_init(&actions);
-    if (rc == 0) {
-        rc = posix_spawnattr_init(&attributes);
-        if (rc == 0) {
-            rc = redirect_child(&actions, in_pipe[0], out_pipe[1], stream ? out_pipe[1] : err_pipe[1]);
-            if (rc == 0) {
-                rc = default_signals(&attributes, stream ? POSIX_SPAWN_SETSID : grouped ? POSIX_SPAWN_SETPGROUP : 0);
-            }
-            if (rc == 0) {
-                rc = posix_spawnp(&pid, items[0], &actions, &attributes, items, child_env);
-            }
-            posix_spawnattr_destroy(&attributes);
-        }
-        posix_spawn_file_actions_destroy(&actions);
-    }
+    int rc = spawn_piped(&pid, items, child_env, cwd_path, in_pipe[0], out_pipe[1], merged ? out_pipe[1] : err_pipe[1],
+                         stream ? POSIX_SPAWN_SETSID : grouped ? POSIX_SPAWN_SETPGROUP : 0);
     close_if_open(&in_pipe[0]);
     close_if_open(&out_pipe[1]);
     close_if_open(&err_pipe[1]);
@@ -1589,7 +1648,7 @@ Error process_run(Arena *arena, StringList argv, String stdin_text, ProcessResul
         close_if_open(&in_pipe[1]);
         close_if_open(&out_pipe[0]);
         close_if_open(&err_pipe[0]);
-        return spawn_failed(err, rc, items[0]);
+        return spawn_failed(err, rc, items[0], cwd_path);
     }
 
     Capture out = {0};
@@ -1631,16 +1690,235 @@ Error process_run(Arena *arena, StringList argv, String stdin_text, ProcessResul
 Error process_run_timeout(Arena *arena, StringList argv, String stdin_text, int64_t timeout_ms,
                           ProcessResult *result, Err *err)
 {
-    return process_run_piped(arena, argv, stdin_text, timeout_ms, (ProcessPump){0}, false, (StringList){0}, result, err);
+    return process_run_piped(arena, argv, stdin_text, timeout_ms, (ProcessPump){0}, false, (StringList){0}, S(""),
+                             result, err);
 }
 
 Error process_run_stream(Arena *scratch, StringList argv, ProcessStreamOptions options, ProcessResult *result, Err *err)
 {
     ArenaMark mark = arena_mark(scratch);
-    ProcessPump pump_options = {.cancel = options.cancel, .sink = options.sink, .context = options.context};
-    Error status = process_run_piped(scratch, argv, S(""), options.timeout_ms, pump_options, true, options.env, result, err);
+    ProcessPump pump_options = {
+        .cancel = options.cancel, .sink = options.sink, .stderr_sink = options.stderr_sink, .context = options.context
+    };
+    Error status = process_run_piped(scratch, argv, options.stdin_text, options.timeout_ms, pump_options, true,
+                                     options.env, options.cwd, result, err);
     arena_release(mark);
     return status;
+}
+
+enum { PROCESS_PIPE_READ = 16 * 1024, PROCESS_PIPE_GRACE_MS = 100 };
+
+struct ProcessPipe {
+    Arena *arena; // Holds this struct and the output read past the last line.
+    pid_t pid;    // 0 once reaped.
+    int input;
+    int output;   // -1 once the child closed it.
+    char *buffer;
+    size_t start;
+    size_t len;
+    size_t capacity;
+};
+
+Error process_spawn_pipe(Arena *scratch, StringList argv, String cwd, StringList env, ProcessPipe **process, Err *err)
+{
+    *process = nullptr;
+    if (argv.count == 0) {
+        return err_set(err, ERR_INVALID_ARGUMENT, "run: no program");
+    }
+    int in_pipe[2] = { -1, -1 };
+    int out_pipe[2] = { -1, -1 };
+    int no_pipe[2] = { -1, -1 };
+    if (!posix_open_pipe(in_pipe) || !posix_open_pipe(out_pipe) || !posix_make_nonblocking(in_pipe[1]) ||
+        !posix_make_nonblocking(out_pipe[0]) || !disable_sigpipe(in_pipe[1])) {
+        Error e = posix_fail_errno(err, "pipe");
+        close_pipe_pairs(in_pipe, out_pipe, no_pipe);
+        return e;
+    }
+    ArenaMark mark = arena_mark(scratch);
+    char **items = build_argv(scratch, argv);
+    char **child_env = env.count ? posix_build_environment(scratch, env) : environ;
+    const char *cwd_path = cwd.len ? str_cstr(scratch, cwd) : "";
+    pid_t pid;
+    int rc = spawn_piped(&pid, items, child_env, cwd_path, in_pipe[0], out_pipe[1], -1, POSIX_SPAWN_SETSID);
+    close_if_open(&in_pipe[0]);
+    close_if_open(&out_pipe[1]);
+    if (rc != 0) {
+        close_pipe_pairs(in_pipe, out_pipe, no_pipe);
+        Error e = spawn_failed(err, rc, items[0], cwd_path);
+        arena_release(mark);
+        return e;
+    }
+    arena_release(mark);
+    Arena *arena = arena_create(0);
+    ProcessPipe *created = arena_push(arena, sizeof *created);
+    *created = (ProcessPipe){
+        .arena = arena,
+        .pid = pid,
+        .input = in_pipe[1],
+        .output = out_pipe[0],
+        .buffer = arena_push_aligned(arena, PROCESS_PIPE_READ, 1),
+        .capacity = PROCESS_PIPE_READ,
+    };
+    *process = created;
+    return ERR_OK;
+}
+
+Error process_pipe_write(ProcessPipe *process, String data, int timeout_ms, Err *err)
+{
+    SigpipeHold hold = sigpipe_hold();
+    Error status = ERR_OK;
+    size_t done = 0;
+    while (done < data.len) {
+        ssize_t n = write(process->input, data.data + done, data.len - done);
+        if (n > 0) {
+            done += (size_t)n;
+            continue;
+        }
+        if (n < 0 && errno == EINTR) {
+            continue;
+        }
+        if (n < 0 && errno == EAGAIN) {
+            struct pollfd waiting = { .fd = process->input, .events = POLLOUT };
+            int ready = poll(&waiting, 1, timeout_ms);
+            if (ready == 0) {
+                status = err_set(err, ERR_TIMEOUT, "the process is not reading its input");
+                break;
+            }
+            if (ready < 0 && errno != EINTR) {
+                status = posix_fail_errno(err, "wait for process input");
+                break;
+            }
+            continue;
+        }
+        status = posix_fail_errno(err, "write to process");
+        break;
+    }
+    sigpipe_release(hold);
+    return status;
+}
+
+// take_line copies the line of len bytes at the start of the buffer and drops it and its newline.
+static String take_line(ProcessPipe *process, Arena *arena, size_t len, size_t consumed)
+{
+    String line = str_copy(arena, (String){ .data = process->buffer + process->start, .len = len });
+    process->start += consumed;
+    return line;
+}
+
+// make_room moves the unread bytes to the front and grows the buffer until a full read fits after them.
+static void make_room(ProcessPipe *process)
+{
+    size_t unread = process->len - process->start;
+    if (process->capacity - unread < PROCESS_PIPE_READ) {
+        size_t capacity = max_size(arena_size_mul(process->capacity, 2), arena_size_add(unread, PROCESS_PIPE_READ));
+        char *fresh = arena_push_aligned(process->arena, capacity, 1);
+        memcpy(fresh, process->buffer + process->start, unread);
+        process->buffer = fresh;
+        process->capacity = capacity;
+    } else if (process->start > 0) {
+        memmove(process->buffer, process->buffer + process->start, unread);
+    }
+    process->start = 0;
+    process->len = unread;
+}
+
+Error process_pipe_read_line(ProcessPipe *process, Arena *arena, int timeout_ms, size_t max_line, String *line,
+                             Err *err)
+{
+    *line = S("");
+    int64_t deadline_ns = timeout_ms < 0 ? -1 : clock_monotonic_ns() + (int64_t)timeout_ms * NS_PER_MILLISECOND;
+    size_t scanned = process->start;
+    for (;;) {
+        const char *unread = process->buffer + scanned;
+        const char *newline = memchr(unread, '\n', process->len - scanned);
+        size_t len = (size_t)((newline ? newline : process->buffer + process->len) - (process->buffer + process->start));
+        if (len > max_line) {
+            return err_set(err, ERR_PARSE, "process output line longer than %zu bytes", max_line);
+        }
+        if (newline) {
+            *line = take_line(process, arena, len, len + 1);
+            return ERR_OK;
+        }
+        if (process->output < 0) {
+            if (len == 0) {
+                return err_set(err, ERR_NOT_FOUND, "the process closed its output");
+            }
+            *line = take_line(process, arena, len, len);
+            return ERR_OK;
+        }
+        int wait_ms = -1;
+        if (deadline_ns >= 0) {
+            int64_t left = deadline_ns - clock_monotonic_ns();
+            wait_ms = left <= 0 ? 0 : (int)min_size((size_t)(left / NS_PER_MILLISECOND + 1), INT32_MAX);
+        }
+        struct pollfd waiting = { .fd = process->output, .events = POLLIN };
+        int ready = poll(&waiting, 1, wait_ms);
+        if (ready < 0 && errno != EINTR) {
+            return posix_fail_errno(err, "wait for process output");
+        }
+        if (ready == 0) {
+            return err_set(err, ERR_TIMEOUT, "no line from the process in time");
+        }
+        make_room(process);
+        scanned = process->len;
+        ssize_t n = read(process->output, process->buffer + process->len, process->capacity - process->len);
+        if (n > 0) {
+            process->len += (size_t)n;
+        } else if (n == 0) {
+            close_if_open(&process->output);
+        } else if (!would_block()) {
+            return posix_fail_errno(err, "read from process");
+        }
+    }
+}
+
+bool process_pipe_reap(ProcessPipe *process, int *exit_code, int *signal)
+{
+    *exit_code = -1;
+    *signal = 0;
+    if (process->pid <= 0) {
+        return false;
+    }
+    int status = 0;
+    pid_t done = waitpid(process->pid, &status, WNOHANG);
+    if (done == 0 || (done < 0 && errno == EINTR)) {
+        return false;
+    }
+    process->pid = 0;
+    if (done > 0) {
+        record_status(status, exit_code, signal);
+    }
+    return true;
+}
+
+void process_pipe_close(ProcessPipe *process)
+{
+    if (process == nullptr) {
+        return;
+    }
+    close_if_open(&process->input);
+    close_if_open(&process->output);
+    if (process->pid > 0) {
+        int64_t until = clock_monotonic_ns() + PROCESS_PIPE_GRACE_MS * NS_PER_MILLISECOND;
+        bool exited = false;
+        bool reaped_elsewhere = false;
+        while (!exited && clock_monotonic_ns() < until) {
+            if (process_has_exited(process->pid, &exited, nullptr) != ERR_OK) {
+                reaped_elsewhere = exited;
+                break;
+            }
+            if (!exited) {
+                clock_sleep_ms(5);
+            }
+        }
+        if (!reaped_elsewhere) {
+            kill(-process->pid, SIGKILL);
+            int status;
+            Error ignored = wait_for(process->pid, &status, nullptr);
+            unused(ignored);
+        }
+    }
+    arena_destroy(process->arena);
 }
 
 Error process_run_interactive(Arena *scratch, StringList argv, int *exit_code, Err *err)
@@ -1660,7 +1938,7 @@ Error process_run_interactive(Arena *scratch, StringList argv, int *exit_code, E
         }
         posix_spawnattr_destroy(&attributes);
     }
-    Error e = rc != 0 ? spawn_failed(err, rc, items[0]) : ERR_OK;
+    Error e = rc != 0 ? spawn_failed(err, rc, items[0], "") : ERR_OK;
     arena_release(mark);
     if (e != ERR_OK) {
         return e;
@@ -1847,7 +2125,7 @@ Error process_spawn_detached(Arena *scratch, StringList argv, String output_path
     posix_spawnattr_destroy(&attributes);
     posix_spawn_file_actions_destroy(&actions);
     if (rc != 0) {
-        return spawn_failed(err, rc, items[0]);
+        return spawn_failed(err, rc, items[0], "");
     }
     reap_in_background(child);
     *pid = (int)child;

@@ -220,12 +220,16 @@ typedef struct ProcessStreamOptions {
     StringList env; // NAME=value replaces/adds a variable; bare NAME removes it.
     ProcessOutputSink sink; // Null discards output.
     void *context;
+    String stdin_text; // Fed to the child, then its stdin is closed.
+    String cwd; // Empty inherits this process's; a missing directory is an error.
+    ProcessOutputSink stderr_sink; // Null merges stderr into sink.
 } ProcessStreamOptions;
 
 // process_run_stream runs argv in a new session without a controlling
-// terminal and with stdin at EOF. As in process_run, argv[0] is looked up
-// on the parent's PATH. Merged stdout/stderr arrives in nonempty, borrowed
-// chunks on the calling thread; the caller must not block in the sink.
+// terminal, feeding it stdin_text. As in process_run, argv[0] is looked up
+// on the parent's PATH. Output arrives in nonempty, borrowed chunks on the
+// calling thread, both sinks sharing context; the caller must not block in
+// a sink.
 // After the child exits, we drain briefly but do not wait for descendants
 // holding the pipe. They are not killed on success; if they keep writing to
 // the pipe, they may see SIGPIPE. On cancellation or timeout before the
@@ -234,6 +238,36 @@ typedef struct ProcessStreamOptions {
 // reports exit status but no buffered output. Scratch is restored.
 [[nodiscard]] Error process_run_stream(Arena *scratch, StringList argv, ProcessStreamOptions options,
                                        ProcessResult *result, Err *err);
+// ProcessPipe is a child that stays alive and talks over its stdin and
+// stdout, such as a server speaking line-delimited JSON. It runs in a new
+// session without a controlling terminal, and its stderr goes to the null
+// device. One thread may write while another reads and reaps; close once
+// neither is in a call.
+typedef struct ProcessPipe ProcessPipe;
+
+// process_spawn_pipe starts argv, argv[0] looked up on the parent's PATH, in
+// cwd, this process's when empty, with env as in ProcessStreamOptions. A
+// program or cwd that is missing is ERR_NOT_FOUND. Scratch is restored.
+[[nodiscard]] Error process_spawn_pipe(Arena *scratch, StringList argv, String cwd, StringList env,
+                                       ProcessPipe **process, Err *err);
+// process_pipe_write returns once all of data is written, or ERR_TIMEOUT once
+// the child has taken nothing for timeout_ms. A child that closed its stdin
+// is an error, never a SIGPIPE.
+[[nodiscard]] Error process_pipe_write(ProcessPipe *process, String data, int timeout_ms, Err *err);
+// process_pipe_read_line waits up to timeout_ms, negative for ever, for the
+// next line of output and copies it without its newline into arena. A
+// partial line stays buffered for the next call, so callers poll a Cancel
+// with short timeouts. Once the child closes its stdout a last line without
+// a newline is returned, then ERR_NOT_FOUND. A line longer than max_line is
+// ERR_PARSE, after which the pipe is out of step and should be closed.
+[[nodiscard]] Error process_pipe_read_line(ProcessPipe *process, Arena *arena, int timeout_ms, size_t max_line,
+                                           String *line, Err *err);
+// process_pipe_reap collects the child's exit without waiting, as pty_reap
+// does: false while it runs, true once with its exit code or signal.
+bool process_pipe_reap(ProcessPipe *process, int *exit_code, int *signal);
+// process_pipe_close closes the child's stdin, gives it a moment to exit,
+// kills its process group unless it was reaped, reaps it and frees process.
+void process_pipe_close(ProcessPipe *process);
 // process_run_interactive runs argv on this process's terminal; *exit_code is 128 plus the signal when one ended it.
 [[nodiscard]] Error process_run_interactive(Arena *scratch, StringList argv, int *exit_code, Err *err);
 bool process_look_path(Arena *arena, String name, String *path);
