@@ -192,7 +192,7 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/term/live.h` | A region redrawn in place below the prompt: only changed lines, cut to the width, one synchronized update a frame |
 | | `mc/term/layout.h` | Boxes with borders, padding, margins and alignment, and blocks joined side by side or above each other, as Lip Gloss does |
 | | `mc/term/spinner.h`, `spring.h`, `progress.h` | Spinners from cli-spinners, damped springs as in Harmonica, progress bars in eighths of a column |
-| | `mc/term/input.h` | Keys, mouse and bracketed paste decoded from a terminal's bytes |
+| | `mc/term/input.h` | Keys, mouse and bracketed paste decoded from a terminal's bytes, with key releases from terminals that speak the kitty keyboard protocol |
 | | `mc/term/list.h` | A list to pick from, scrolled to keep the cursor in view |
 | | `mc/term/screen.h` | A full-screen grid of cells that writes only what changed, the way btop draws, and takes styled text too, wrapped as in a log view with the theme's 16 colours |
 | | `mc/term/draw.h`, `history.h` | Panels with titles, meters, braille graphs and sparklines of a history of samples |

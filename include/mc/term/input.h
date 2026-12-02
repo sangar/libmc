@@ -19,6 +19,9 @@ typedef enum Key {
     KEY_PAGE_DOWN,
     KEY_INSERT,
     KEY_DELETE,
+    KEY_SHIFT, // A modifier key on its own, which only the kitty protocol reports.
+    KEY_CTRL,
+    KEY_ALT,
     KEY_MOUSE,
     KEY_PASTE,
     KEY_FOCUS_IN,
@@ -34,13 +37,26 @@ typedef enum MouseAction {
     MOUSE_WHEEL_DOWN,
 } MouseAction;
 
+// KeyPhase is whether a key went down, repeats while held or came up. Only
+// the kitty keyboard protocol reports repeats and releases; without it every
+// key is a press.
+typedef enum KeyPhase { KEY_PRESS, KEY_REPEAT, KEY_RELEASE } KeyPhase;
+
+// INPUT_KITTY_KEYS_ON asks a terminal that speaks the kitty keyboard protocol
+// to report every key, modifiers included, as an escape code with its phase,
+// until INPUT_KITTY_KEYS_OFF. Other terminals ignore both.
+#define INPUT_KITTY_KEYS_ON "\x1b[>31u"
+#define INPUT_KITTY_KEYS_OFF "\x1b[<u"
+
 // Event is one key press, mouse action or paste. raw is the bytes it came
 // from, a view into the decoded input, for passing it on to a program.
 typedef struct Event {
     Key key;
     uint32_t codepoint; // for KEY_CHAR, lower case for a control key
+    uint32_t base;      // for KEY_CHAR, the key itself, without shift or caps lock, the same from press to release
     bool ctrl;
     bool alt;
+    KeyPhase phase;
     MouseAction mouse;
     int mouse_button; // 0 left, 1 middle, 2 right
     int x;            // 0-based column of a mouse event

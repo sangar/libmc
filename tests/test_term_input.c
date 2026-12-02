@@ -103,7 +103,56 @@ static void input_decodes_terminal_strings_and_focus(Test *test)
     test_check(test, event.key == KEY_FOCUS_OUT, "focus out");
 }
 
+static void input_decodes_kitty_keys(Test *test)
+{
+    size_t used;
+    Event event = decode_event(test, "\x1b[97u", &used);
+    test_check(test, event.key == KEY_CHAR && event.codepoint == 'a' && event.phase == KEY_PRESS && used == 5, "a letter");
+    event = decode_event(test, "\x1b[97:65;2u", &used);
+    test_check(test, event.key == KEY_CHAR && event.codepoint == 'A' && !event.ctrl, "a shifted letter takes its shifted form");
+    event = decode_event(test, "\x1b[99;5u", &used);
+    test_check(test, event.key == KEY_CHAR && event.codepoint == 'c' && event.ctrl, "ctrl-c, as the legacy byte decodes");
+    event = decode_event(test, "\x1b[97;1:2u", &used);
+    test_check(test, event.key == KEY_CHAR && event.phase == KEY_REPEAT, "a held key repeats");
+    event = decode_event(test, "\x1b[1;1:3A", &used);
+    test_check(test, event.key == KEY_UP && event.phase == KEY_RELEASE && !event.ctrl, "an arrow comes up");
+    event = decode_event(test, "\x1b[5;5:3~", &used);
+    test_check(test, event.key == KEY_PAGE_UP && event.ctrl && event.phase == KEY_RELEASE, "ctrl-page up comes up");
+    event = decode_event(test, "\x1b[27u", &used);
+    test_check(test, event.key == KEY_ESCAPE, "escape");
+    event = decode_event(test, "\x1b[13;1:3u", &used);
+    test_check(test, event.key == KEY_ENTER && event.phase == KEY_RELEASE, "enter comes up");
+    event = decode_event(test, "\x1b[9;2u", &used);
+    test_check(test, event.key == KEY_BACKTAB, "shift-tab");
+    event = decode_event(test, "\x1b[57442;5u", &used);
+    test_check(test, event.key == KEY_CTRL && event.ctrl, "the ctrl key on its own");
+    event = decode_event(test, "\x1b[57447;1:3u", &used);
+    test_check(test, event.key == KEY_SHIFT && event.phase == KEY_RELEASE, "right shift comes up");
+    event = decode_event(test, "\x1b[57376u", &used);
+    test_check(test, event.key == KEY_UNKNOWN, "a function key without a Key");
+    event = decode_event(test, "\x1b[119:87;2;87u", &used);
+    test_check(test, event.codepoint == 'W' && event.base == 'w', "a key types its text and keeps its own codepoint");
+    event = decode_event(test, "\x1b[119:87;2:3u", &used);
+    test_check(test, event.codepoint == 'W' && event.base == 'w' && event.phase == KEY_RELEASE,
+               "a release without text has the same base as its press");
+    event = decode_event(test, "\x1b[97;65;65u", &used);
+    test_check(test, event.codepoint == 'A' && event.base == 'a', "caps lock types upper case");
+    event = decode_event(test, "\x1b[1089::99;5u", &used);
+    test_check(test, event.codepoint == 'c' && event.ctrl, "ctrl-c on another layout is the key in its place");
+    event = decode_event(test, "\x1b[99:67;6u", &used);
+    test_check(test, event.codepoint == 'c' && event.ctrl, "ctrl-shift-c is ctrl-c, as the legacy byte is");
+    event = decode_event(test, "\x1b[57404;129;53u", &used);
+    test_check(test, event.key == KEY_CHAR && event.codepoint == '5', "a keypad digit");
+    event = decode_event(test, "\x1b[57417u", &used);
+    test_check(test, event.key == KEY_LEFT, "a keypad arrow");
+    event = decode_event(test, "j", &used);
+    test_check(test, event.base == 'j', "a legacy key is its own base");
+    event = decode_event(test, "\x1b[?15u", &used);
+    test_check(test, event.key == KEY_UNKNOWN && used == 6, "the terminal's reply to a flags query");
+}
+
 const TestCase TERM_INPUT_TESTS[] = {
+    { "input_decodes_kitty_keys", input_decodes_kitty_keys },
     { "input_decodes_terminal_strings_and_focus", input_decodes_terminal_strings_and_focus },
     { "input_decodes_keys", input_decodes_keys },
     { "input_waits_for_the_rest_of_a_sequence", input_waits_for_the_rest_of_a_sequence },

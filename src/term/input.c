@@ -13,28 +13,37 @@ static Event plain(Key key, String raw)
 }
 
 // CSI parameters: up to PARAM_LIMIT numbers separated by ';', 0 when empty.
+// A parameter may have sub-parameters after ':', as the kitty keyboard
+// protocol writes a key's shifted form and an event's phase.
 typedef struct {
     int values[PARAM_LIMIT];
+    int second[PARAM_LIMIT]; // the first sub-parameter, 0 when absent
+    int third[PARAM_LIMIT];  // the second sub-parameter
     size_t count;
-    bool private_marker; // a leading '<', as SGR mouse reports have
+    char marker; // a leading '<', '=', '>' or '?'; SGR mouse reports have '<'
 } Params;
 
 static Params parse_params(String text)
 {
     Params params = { 0 };
     size_t start = 0;
-    if (text.len > 0 && text.data[0] == '<') {
-        params.private_marker = true;
+    if (text.len > 0 && text.data[0] >= '<' && text.data[0] <= '?') {
+        params.marker = text.data[0];
         start = 1;
     }
     params.count = 1;
+    size_t sub = 0;
     for (size_t i = start; i < text.len; i++) {
         char c = text.data[i];
         if (c == ';' && params.count < PARAM_LIMIT) {
             params.count++;
-        } else if (c >= '0' && c <= '9') {
-            int *value = &params.values[params.count - 1];
-            *value = *value < 100000 ? *value * 10 + (c - '0') : *value;
+            sub = 0;
+        } else if (c == ':') {
+            sub++;
+        } else if (c >= '0' && c <= '9' && sub < 3) {
+            int *fields[] = { params.values, params.second, params.third };
+            int *value = &fields[sub][params.count - 1];
+            *value = *value < 10000000 ? *value * 10 + (c - '0') : *value;
         }
     }
     return params;
@@ -103,20 +112,93 @@ static Key letter_key(char final)
     }
 }
 
+enum {
+    KITTY_LEFT_SHIFT = 57441,
+    KITTY_LEFT_CTRL = 57442,
+    KITTY_LEFT_ALT = 57443,
+    KITTY_RIGHT_SHIFT = 57447,
+    KITTY_RIGHT_CTRL = 57448,
+    KITTY_RIGHT_ALT = 57449,
+    KITTY_KEYPAD_0 = 57399,
+    KITTY_KEYPAD_ENTER = 57414,
+    KITTY_KEYPAD_LEFT = 57417,
+    KITTY_KEYPAD_DELETE = 57426,
+    KITTY_PRIVATE_FIRST = 57344, // Unicode's private use area holds the other functional keys.
+    KITTY_PRIVATE_LAST = 63743,
+};
+
+// The keypad's keys from 0 on, as KITTY_KEYPAD_0 numbers them: the text of
+// those that type, or the key of those that move, from KITTY_KEYPAD_LEFT.
+static const char KEYPAD_TEXT[] = "0123456789./*-+";
+static const Key KEYPAD_KEYS[] = { KEY_LEFT, KEY_RIGHT, KEY_UP, KEY_DOWN, KEY_PAGE_UP,
+                                   KEY_PAGE_DOWN, KEY_HOME, KEY_END, KEY_INSERT, KEY_DELETE };
+
+// A kitty protocol key: CSI code[:shifted[:base layout]] ; modifiers[:phase]
+// ; text u, where text is the codepoint the key types, if any.
+static Event kitty_key(Params params, int modifiers, String raw)
+{
+    int code = params.values[0];
+    if (code >= KITTY_KEYPAD_0 && code < KITTY_KEYPAD_0 + (int)sizeof KEYPAD_TEXT - 1) {
+        code = KEYPAD_TEXT[code - KITTY_KEYPAD_0];
+    } else if (code >= KITTY_KEYPAD_LEFT && code <= KITTY_KEYPAD_DELETE) {
+        return plain(KEYPAD_KEYS[code - KITTY_KEYPAD_LEFT], raw);
+    }
+    switch (code) {
+    case 27:
+        return plain(KEY_ESCAPE, raw);
+    case 13:
+    case KITTY_KEYPAD_ENTER:
+        return plain(KEY_ENTER, raw);
+    case 9:
+        return plain((modifiers & 1) != 0 ? KEY_BACKTAB : KEY_TAB, raw);
+    case 127:
+        return plain(KEY_BACKSPACE, raw);
+    case KITTY_LEFT_SHIFT:
+    case KITTY_RIGHT_SHIFT:
+        return plain(KEY_SHIFT, raw);
+    case KITTY_LEFT_CTRL:
+    case KITTY_RIGHT_CTRL:
+        return plain(KEY_CTRL, raw);
+    case KITTY_LEFT_ALT:
+    case KITTY_RIGHT_ALT:
+        return plain(KEY_ALT, raw);
+    default:
+        break;
+    }
+    if (code < 0x20 || code > 0x10ffff || (code >= KITTY_PRIVATE_FIRST && code <= KITTY_PRIVATE_LAST)) {
+        return plain(KEY_UNKNOWN, raw);
+    }
+    Event event = plain(KEY_CHAR, raw);
+    event.base = (uint32_t)code;
+    // A control key is the key the layout puts there, as the legacy byte is;
+    // other keys are what they type, which caps lock and shift change.
+    int typed = params.count > 2 && params.values[2] >= 0x20 ? params.values[2]
+              : (modifiers & 1) != 0 && params.second[0] > 0 ? params.second[0]
+                                                            : code;
+    event.codepoint = (uint32_t)((modifiers & 4) != 0 ? (params.third[0] > 0 ? params.third[0] : code) : typed);
+    return event;
+}
+
 static Event csi_event(String body, char final, String raw)
 {
     if (raw.data[1] == '[' && !body.len && (final == 'I' || final == 'O')) {
         return plain(final == 'I' ? KEY_FOCUS_IN : KEY_FOCUS_OUT, raw);
     }
     Params params = parse_params(body);
-    if (params.private_marker && (final == 'M' || final == 'm')) {
+    if (params.marker == '<' && (final == 'M' || final == 'm')) {
         return mouse_event(params, final, raw);
     }
-    Event event = plain(final == '~' ? tilde_key(params.values[0]) : letter_key(final), raw);
-    // A second parameter is 1 plus the modifier bits: 1 shift, 2 alt, 4 ctrl.
+    if (params.marker) {
+        return plain(KEY_UNKNOWN, raw);
+    }
+    // A second parameter is 1 plus the modifier bits: 1 shift, 2 alt, 4 ctrl;
+    // the kitty protocol adds the phase: 1 press, 2 repeat, 3 release.
     int modifiers = params.count > 1 && params.values[1] > 0 ? params.values[1] - 1 : 0;
+    Event event = final == 'u' ? kitty_key(params, modifiers, raw)
+                               : plain(final == '~' ? tilde_key(params.values[0]) : letter_key(final), raw);
     event.alt = (modifiers & 2) != 0;
     event.ctrl = (modifiers & 4) != 0;
+    event.phase = params.second[1] == 2 ? KEY_REPEAT : params.second[1] == 3 ? KEY_RELEASE : KEY_PRESS;
     return event;
 }
 
@@ -283,6 +365,7 @@ bool input_decode(String bytes, bool complete, Event *event, size_t *used)
     if (first < 0x20) {
         *event = plain(KEY_CHAR, raw);
         event->codepoint = first == 0 ? ' ' : (uint32_t)('a' + first - 1);
+        event->base = event->codepoint;
         event->ctrl = true;
         return true;
     }
@@ -296,5 +379,6 @@ bool input_decode(String bytes, bool complete, Event *event, size_t *used)
     *used = position;
     *event = plain(KEY_CHAR, str_slice(bytes, 0, position));
     event->codepoint = codepoint;
+    event->base = codepoint;
     return true;
 }
