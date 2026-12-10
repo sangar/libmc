@@ -148,8 +148,8 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/platform/poll.h` | An event loop's wait on many sockets, on kqueue and epoll, with a wake from other threads; the `net_try_*` calls move bytes without waiting |
 | | `mc/platform/watch.h` | Recursive file watching on FSEvents and inotify, in settled batches of paths |
 | | `mc/platform/service.h` | Per-user login services: launchd agents and systemd user units |
-| | `mc/platform/terminal.h` | The controlling terminal in raw mode, its size and the width of any terminal descriptor, and waits that wake on input, resizes or another thread |
-| | `mc/platform/pty.h` | Programs run on a pseudo-terminal of their own: output, typed input, resizing, signals to the whole process group |
+| | `mc/platform/terminal.h` | The controlling terminal in raw mode, its size in cells and pixels and the width of any terminal descriptor, and waits that wake on input, resizes or another thread |
+| | `mc/platform/pty.h` | Programs run on a pseudo-terminal of their own: output, typed input, resizing in cells and pixels, signals to the whole process group |
 | | `mc/platform/sysinfo.h` | CPU ticks per core, memory, swap, network bytes, load and uptime, the CPU time and memory of a process group, and the busy share and rates between two samples |
 | | `mc/platform/procinfo.h` | TCP and UDP sockets with the processes that hold them, a process's command line, working directory, group and open files, and account names |
 | concurrency | `mc/concurrency/cancel.h` | Cancellation token with waits and sleeps that wake on cancel |
@@ -162,7 +162,7 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/encoding/json.h` | Strict JSON parsing with line and column errors, encoding and quoting, on yyjson |
 | | `mc/encoding/yaml.h` | YAML 1.2 parsing with core schema typing and shared aliases, on cyaml |
 | | `mc/encoding/base64.h` | RFC 4648 Base64, standard with padding or URL-safe without, decoding only the canonical encoding, or any text leniently as mail needs |
-| | `mc/encoding/gzip.h` | gzip compression with an optional header comment, and decompression bounded in size, on zlib |
+| | `mc/encoding/gzip.h` | gzip compression with an optional header comment, zlib's own format as PNG and the kitty graphics protocol carry it, and decompression of both bounded in size, on zlib |
 | | `mc/encoding/dotenv.h` | `.env` files into `NAME=value` entries, with quotes and comments and no expansion |
 | | `mc/encoding/markdown.h` | CommonMark with GitHub's tables, task lists, strikethrough and autolinks to HTML, on md4c; raw HTML and script links shown as text unless allowed |
 | | `mc/encoding/xml.h` | XML 1.0 as start tags, end tags and text, on Expat, with entity expansion bounded and external entities never loaded; documents written with text and attributes escaped |
@@ -194,6 +194,7 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/term/spinner.h`, `spring.h`, `progress.h` | Spinners from cli-spinners, damped springs as in Harmonica, progress bars in eighths of a column |
 | | `mc/term/input.h` | Keys, mouse and bracketed paste decoded from a terminal's bytes, with key releases from terminals that speak the kitty keyboard protocol |
 | | `mc/term/list.h` | A list to pick from, scrolled to keep the cursor in view |
+| | `mc/term/image.h` | Pictures on terminals that speak the kitty graphics protocol: pixels sent compressed and shown scaled to cells, replaced in place for animation, and deleted |
 | | `mc/term/screen.h` | A full-screen grid of cells that writes only what changed, the way btop draws, and takes styled text too, wrapped as in a log view with the theme's 16 colours |
 | | `mc/term/draw.h`, `history.h` | Panels with titles, meters, braille graphs and sparklines of a history of samples |
 | | `mc/term/logbuf.h` | A program's terminal output as lines: colours kept, carriage returns rewriting the line, other control dropped |

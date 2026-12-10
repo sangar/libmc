@@ -28,6 +28,10 @@ void terminal_close(Terminal *terminal);
 typedef struct TerminalSize {
     int columns;
     int rows;
+    // The size in pixels, which a terminal that shows pictures reports; 0
+    // when the terminal does not say.
+    int width_pixels;
+    int height_pixels;
 } TerminalSize;
 
 // terminal_size is 80 by 24 when the system does not know the size.

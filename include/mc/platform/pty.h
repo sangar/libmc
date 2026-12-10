@@ -19,6 +19,8 @@ typedef struct Pty {
 typedef struct PtySize {
     int columns;
     int rows;
+    int width_pixels; // 0 when unknown, as for a terminal that shows no pictures
+    int height_pixels;
 } PtySize;
 
 typedef enum PtySignal {

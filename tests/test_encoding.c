@@ -380,6 +380,33 @@ static void gzip_refuses_malformed_and_oversized_data(Test *test)
                "more than max_bytes");
 }
 
+static void zlib_round_trips(Test *test)
+{
+    String text = str_repeat(test->arena, S("blåbær og bringebær, "), 200);
+    String compressed = { 0 };
+    String back = { 0 };
+    Err err = { 0 };
+    test_check(test, zlib_compress(test->arena, text, 1, &compressed, &err) == ERR_OK, err.msg);
+    test_check(test, compressed.len > 2 && (uint8_t)compressed.data[0] == 0x78, "zlib's header: deflate, 32 KB window");
+    test_check(test, compressed.len < text.len / 10, "repetitive text shrinks");
+    test_check(test, zlib_decompress(test->arena, compressed, text.len, &back, &err) == ERR_OK, err.msg);
+    test_check_str(test, back, text, "the text comes back");
+}
+
+static void zlib_refuses_gzip_oversized_data_and_bad_levels(Test *test)
+{
+    String text = str_repeat(test->arena, S("a"), 10000);
+    String compressed = { 0 };
+    String gzipped = { 0 };
+    String back = { 0 };
+    test_check(test, zlib_compress(test->arena, text, 0, &compressed, nullptr) == ERR_OK, "compress");
+    test_check(test, gzip_compress(test->arena, text, nullptr, &gzipped, nullptr) == ERR_OK, "gzip");
+    test_check(test, zlib_decompress(test->arena, gzipped, text.len, &back, nullptr) == ERR_PARSE, "gzip is not zlib");
+    test_check(test, zlib_decompress(test->arena, compressed, text.len - 1, &back, nullptr) == ERR_UNSUPPORTED,
+               "more than max_bytes");
+    test_check(test, zlib_compress(test->arena, text, 10, &compressed, nullptr) == ERR_INVALID_ARGUMENT, "level 10");
+}
+
 static void dotenv_reads_names_and_values(Test *test)
 {
     static const char TEXT[] = "# settings\n"
@@ -681,6 +708,8 @@ const TestCase ENCODING_TESTS[] = {
     { "base64_decodes_mail_leniently", base64_decodes_mail_leniently },
     { "gzip_round_trips_with_and_without_a_comment", gzip_round_trips_with_and_without_a_comment },
     { "gzip_refuses_malformed_and_oversized_data", gzip_refuses_malformed_and_oversized_data },
+    { "zlib_round_trips", zlib_round_trips },
+    { "zlib_refuses_gzip_oversized_data_and_bad_levels", zlib_refuses_gzip_oversized_data_and_bad_levels },
     { "json_parses_every_kind", json_parses_every_kind },
     { "json_decodes_strings", json_decodes_strings },
     { "json_rejects_malformed_input", json_rejects_malformed_input },
