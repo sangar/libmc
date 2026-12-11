@@ -34,6 +34,7 @@ typedef struct {
 
 // Abort cases that live with the tests that run them.
 void terminal_round_trip(void);
+void terminal_size_round_trip(void);
 void signal_watch_round_trip(void);
 void reaper_round_trip(void);
 void children_round_trip(void);

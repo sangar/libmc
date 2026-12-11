@@ -10,7 +10,7 @@
 
 enum { OUTPUT_DEADLINE_MS = 5000 };
 
-static const PtySize SIZE = { .columns = 100, .rows = 30 };
+static const PtySize SIZE = { .columns = 100, .rows = 30, .width_pixels = 900, .height_pixels = 600 };
 
 static StringList shell(Arena *arena, const char *script)
 {
@@ -165,11 +165,27 @@ void terminal_round_trip(void)
     abort();
 }
 
-static void terminal_closes_on_a_pseudo_terminal(Test *test)
+// terminal_size_round_trip aborts only if the controlling terminal is SIZE, pixels included.
+void terminal_size_round_trip(void)
+{
+    Terminal *terminal;
+    if (terminal_open(&terminal, nullptr) != ERR_OK) {
+        return;
+    }
+    TerminalSize size = terminal_size(terminal);
+    terminal_close(terminal);
+    if (size.columns == SIZE.columns && size.rows == SIZE.rows && size.width_pixels == SIZE.width_pixels &&
+        size.height_pixels == SIZE.height_pixels) {
+        abort();
+    }
+}
+
+// aborts_on_a_pseudo_terminal runs the test binary's abort_case on a terminal of SIZE.
+static bool aborts_on_a_pseudo_terminal(Test *test, const char *abort_case)
 {
     Arena *a = test->arena;
     Err err = { 0 };
-    const char *const args[] = { "", "--abort-case", "terminal_round_trip" };
+    const char *const args[] = { "", "--abort-case", abort_case };
     StringList argv = strlist_of(a, countof(args), args);
     test_check(test, process_executable_path(a, &argv.items[0], &err) == ERR_OK, "find the test binary");
     Pty pty;
@@ -183,8 +199,18 @@ static void terminal_closes_on_a_pseudo_terminal(Test *test)
         unused(killed);
         wait_for_exit(&pty, &exit_code, &signal);
     }
-    test_check(test, ended && signal == SIGABRT, "terminal_close returns");
     pty_close(&pty);
+    return ended && signal == SIGABRT;
+}
+
+static void terminal_closes_on_a_pseudo_terminal(Test *test)
+{
+    test_check(test, aborts_on_a_pseudo_terminal(test, "terminal_round_trip"), "terminal_close returns");
+}
+
+static void terminal_reports_its_size_in_pixels(Test *test)
+{
+    test_check(test, aborts_on_a_pseudo_terminal(test, "terminal_size_round_trip"), "columns, rows and pixels");
 }
 
 // caught runs a shell that says which of HUP and QUIT it gets, sends it
@@ -236,6 +262,7 @@ const TestCase PTY_TESTS[] = {
     { "pty_env_removes_and_finds_programs_on_the_childs_path", pty_env_removes_and_finds_programs_on_the_childs_path },
     { "pty_reports_what_cannot_start", pty_reports_what_cannot_start },
     { "terminal_closes_on_a_pseudo_terminal", terminal_closes_on_a_pseudo_terminal },
+    { "terminal_reports_its_size_in_pixels", terminal_reports_its_size_in_pixels },
     { "pty_sends_reload_and_quit", pty_sends_reload_and_quit },
     { nullptr, nullptr },
 };

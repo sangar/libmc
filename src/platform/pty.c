@@ -24,6 +24,8 @@ static struct winsize window_size(PtySize size)
     return (struct winsize) {
         .ws_col = (unsigned short)size.columns,
         .ws_row = (unsigned short)size.rows,
+        .ws_xpixel = (unsigned short)size.width_pixels,
+        .ws_ypixel = (unsigned short)size.height_pixels,
     };
 }
 

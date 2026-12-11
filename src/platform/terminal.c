@@ -184,9 +184,11 @@ TerminalSize terminal_size(Terminal *terminal)
 {
     struct winsize size;
     if (ioctl(terminal->fd, TIOCGWINSZ, &size) == 0 && size.ws_col > 0 && size.ws_row > 0) {
-        return (TerminalSize){ size.ws_col, size.ws_row };
+        return (TerminalSize){
+            .columns = size.ws_col, .rows = size.ws_row, .width_pixels = size.ws_xpixel, .height_pixels = size.ws_ypixel
+        };
     }
-    return (TerminalSize){ 80, 24 };
+    return (TerminalSize){ .columns = 80, .rows = 24 };
 }
 
 Error terminal_write(Terminal *terminal, String text, Err *err)
