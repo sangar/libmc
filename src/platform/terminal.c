@@ -248,6 +248,15 @@ bool terminal_read_byte(Terminal *terminal, int timeout_ms, unsigned char *byte)
     return read(terminal->fd, byte, 1) == 1;
 }
 
+void terminal_suspend(Terminal *terminal)
+{
+    tcsetattr(terminal->fd, TCSAFLUSH, &terminal->saved);
+    kill(0, SIGTSTP);
+    enter_raw_mode(terminal->fd, &terminal->saved);
+    atomic_store(&terminal->resized, true);
+    notify(terminal);
+}
+
 void terminal_wake(Terminal *terminal)
 {
     atomic_store(&terminal->woken, true);

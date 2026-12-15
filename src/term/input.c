@@ -1,5 +1,7 @@
 #include "mc/term/input.h"
 
+#include <string.h>
+
 #include "mc/text/utf8.h"
 
 enum { ESC = 0x1b, DEL = 0x7f, BEL = 0x07, PARAM_LIMIT = 4 };
@@ -382,3 +384,73 @@ bool input_decode(String bytes, bool complete, Event *event, size_t *used)
     event->base = codepoint;
     return true;
 }
+
+static String unread(const InputReader *reader)
+{
+    return (String) { (const char *)reader->bytes + reader->at, reader->len - reader->at };
+}
+
+// fill moves the unread bytes to the front, then appends the bytes that
+// arrive within wait_ms and all that follow at once; it reports whether any came.
+static bool fill(InputReader *reader, Terminal *terminal, int wait_ms)
+{
+    memmove(reader->bytes, reader->bytes + reader->at, reader->len - reader->at);
+    reader->len -= reader->at;
+    reader->at = 0;
+    size_t before = reader->len;
+    unsigned char byte;
+    while (reader->len < INPUT_READER_BYTES && terminal_read_byte(terminal, wait_ms, &byte)) {
+        reader->bytes[reader->len++] = byte;
+        wait_ms = 0;
+    }
+    return reader->len > before;
+}
+
+// read_part stores the next part of a paste or terminal string cut short.
+static bool read_part(InputReader *reader, Terminal *terminal, Event *event)
+{
+    for (;;) {
+        String bytes = unread(reader);
+        String text;
+        bool ended;
+        size_t used = reader->pasting ? input_paste_rest(bytes, &text, &ended) : input_string_rest(bytes, &ended);
+        if (used == 0) {
+            if (fill(reader, terminal, 0)) {
+                continue;
+            }
+            return false;
+        }
+        *event = plain(reader->pasting ? KEY_PASTE : KEY_UNKNOWN, str_slice(bytes, 0, used));
+        reader->pasting = reader->pasting && !ended;
+        reader->in_string = reader->in_string && !ended;
+        reader->at += used;
+        return true;
+    }
+}
+
+bool input_read(InputReader *reader, Terminal *terminal, Event *event)
+{
+    if (reader->at == reader->len) {
+        fill(reader, terminal, 0);
+    }
+    if (reader->at == reader->len) {
+        return false;
+    }
+    if (reader->pasting || reader->in_string) {
+        return read_part(reader, terminal, event);
+    }
+    size_t used;
+    while (!input_decode(unread(reader), false, event, &used)) {
+        // The start of an escape sequence: its rest is usually on its way.
+        if (unread(reader).len == INPUT_READER_BYTES || !fill(reader, terminal, INPUT_ESCAPE_WAIT_MS)) {
+            bool decoded = input_decode(unread(reader), true, event, &used);
+            unused(decoded);
+            break;
+        }
+    }
+    reader->pasting = input_paste_continues(*event);
+    reader->in_string = input_string_continues(*event);
+    reader->at += used;
+    return true;
+}
+

@@ -145,6 +145,7 @@ const AbortCase ABORT_CASES[] = {
     { "signal_watch_round_trip", signal_watch_round_trip },
     { "reaper_round_trip", reaper_round_trip },
     { "children_round_trip", children_round_trip },
+    { "input_read_transcript", input_read_transcript },
     { nullptr, nullptr },
 };
 

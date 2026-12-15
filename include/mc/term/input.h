@@ -1,5 +1,6 @@
 #pragma once
 
+#include "mc/platform/terminal.h"
 #include "mc/text/str.h"
 
 typedef enum Key {
@@ -96,3 +97,26 @@ bool input_paste_continues(Event event);
 // marker, or all of bytes but a tail that could start the end marker. It
 // stores that text and whether the paste ended, and returns the bytes taken.
 size_t input_paste_rest(String bytes, String *text, bool *ended);
+
+enum { INPUT_READER_BYTES = 8192, INPUT_ESCAPE_WAIT_MS = 30 };
+
+// InputReader turns what a terminal sends into events. It keeps the start of
+// an event until its rest arrives, and takes an escape sequence whose rest
+// does not come within INPUT_ESCAPE_WAIT_MS as keys, a lone escape as the
+// escape key. A paste or terminal string longer than INPUT_READER_BYTES comes
+// in parts: each part of a paste is a KEY_PASTE whose input_paste_text is the
+// part's text and for which input_paste_continues holds until the last one;
+// each part of a terminal string is a KEY_UNKNOWN.
+// InputReader reader = { 0 }; has read nothing.
+typedef struct InputReader {
+    unsigned char bytes[INPUT_READER_BYTES];
+    size_t len;
+    size_t at; // where the next event starts
+    bool pasting;
+    bool in_string;
+} InputReader;
+
+// input_read stores the next event from terminal and returns true, or returns
+// false when none has arrived. It waits only for the rest of an escape
+// sequence. event->raw stays valid until the next call.
+bool input_read(InputReader *reader, Terminal *terminal, Event *event);
