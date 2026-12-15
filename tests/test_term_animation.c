@@ -1,3 +1,6 @@
+#include <math.h>
+
+#include "mc/term/ease.h"
 #include "mc/term/progress.h"
 #include "mc/term/spinner.h"
 #include "mc/term/spring.h"
@@ -51,9 +54,19 @@ static void test_progress(Test *test)
     test_check_str(test, bar(test, 1.5), S("██████████"), "clamped to full");
 }
 
+static void test_ease(Test *test)
+{
+    test_check(test, ease_out_cubic(-1.0f) == 0.0f && ease_out_cubic(2.0f) == 1.0f, "clamps to 0 and 1");
+    test_check(test, ease_out_cubic(0.5f) == 0.875f, "covers most of the way by half time");
+    test_check(test, fabsf(ease_wave(0, 1000, 0.0f) - 0.5f) < 0.001f, "starts at the middle");
+    test_check(test, fabsf(ease_wave(250, 1000, 0.0f) - 1.0f) < 0.001f, "peaks a quarter period in");
+    test_check(test, fabsf(ease_wave(1250, 1000, 0.25f) - 0.5f) < 0.001f, "a phase shifts it later");
+}
+
 const TestCase TERM_ANIMATION_TESTS[] = {
     { "spinner", test_spinner },
     { "spring", test_spring },
     { "progress", test_progress },
+    { "ease", test_ease },
     { nullptr, nullptr },
 };
