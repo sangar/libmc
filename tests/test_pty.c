@@ -4,6 +4,7 @@
 #include "mc/text/path.h"
 #include "mc/platform/pty.h"
 #include "mc/platform/terminal.h"
+#include "mc/term/input.h"
 
 #include <signal.h>
 #include <stdlib.h>
@@ -180,6 +181,97 @@ void terminal_size_round_trip(void)
     }
 }
 
+// input_read_transcript writes ready, then a line for each event it reads
+// from the controlling terminal, a paste once it has all of it, until q.
+void input_read_transcript(void)
+{
+    Terminal *terminal;
+    if (terminal_open(&terminal, nullptr) != ERR_OK) {
+        return;
+    }
+    Arena *arena = arena_create(0);
+    InputReader *reader = arena_push(arena, sizeof *reader);
+    Error written = terminal_write(terminal, S("ready\r\n"), nullptr);
+    size_t paste_bytes = 0;
+    size_t paste_parts = 0;
+    bool quit = false;
+    while (written == ERR_OK && !quit && terminal_wait(terminal, OUTPUT_DEADLINE_MS).input) {
+        Event event;
+        while (written == ERR_OK && !quit && input_read(reader, terminal, &event)) {
+            String line = S("other");
+            if (event.key == KEY_CHAR) {
+                quit = event.codepoint == 'q';
+                line = str_format(arena, "char %c", (char)event.codepoint);
+            } else if (event.key == KEY_UP || event.key == KEY_DOWN || event.key == KEY_ESCAPE) {
+                line = event.key == KEY_UP ? S("up") : event.key == KEY_DOWN ? S("down") : S("escape");
+            } else if (event.key == KEY_PASTE) {
+                paste_bytes += input_paste_text(event.raw).len;
+                paste_parts++;
+                if (input_paste_continues(event)) {
+                    continue;
+                }
+                line = str_format(arena, "paste %zu bytes in %s", paste_bytes, paste_parts > 1 ? "parts" : "one");
+            }
+            written = terminal_write(terminal, str_concat(arena, line, S("\r\n")), nullptr);
+        }
+    }
+    terminal_close(terminal);
+    arena_destroy(arena);
+}
+
+// read_until holds what the child has written into output until it contains want.
+static bool read_until(Pty *pty, StringBuilder *output, String want)
+{
+    int64_t deadline = clock_monotonic_ns() + (int64_t)OUTPUT_DEADLINE_MS * NS_PER_MILLISECOND;
+    while (!str_contains(str_builder_finish(output), want) && clock_monotonic_ns() < deadline) {
+        char buffer[512];
+        size_t got;
+        if (pty_read(pty, 50, buffer, sizeof buffer, &got) == PTY_DATA) {
+            str_builder_append(output, (String) { buffer, got });
+        }
+    }
+    return str_contains(str_builder_finish(output), want);
+}
+
+static void input_read_waits_for_escapes_and_splits_long_pastes(Test *test)
+{
+    Arena *a = test->arena;
+    Err err = { 0 };
+    const char *const args[] = { "", "--abort-case", "input_read_transcript" };
+    StringList argv = strlist_of(a, countof(args), args);
+    test_check(test, process_executable_path(a, &argv.items[0], &err) == ERR_OK, "find the test binary");
+    Pty pty;
+    test_check(test, pty_spawn(a, argv, S(""), (StringList) { 0 }, SIZE, &pty, &err) == ERR_OK, "spawn it");
+    StringBuilder output = str_builder_create(a, 256);
+    test_check(test, read_until(&pty, &output, S("ready\r\n")), "the reader starts");
+
+    test_check(test, pty_write(&pty, S("a\x1b[A"), 1000, &err) == ERR_OK, "type a and up at once");
+    test_check(test, read_until(&pty, &output, S("char a\r\nup\r\n")), "a key, then a whole sequence");
+    test_check(test, pty_write(&pty, S("\x1b["), 1000, &err) == ERR_OK, "type the start of down");
+    clock_sleep_ms(5);
+    test_check(test, pty_write(&pty, S("B"), 1000, &err) == ERR_OK, "type the rest of down");
+    test_check(test, read_until(&pty, &output, S("down\r\n")), "the rest arriving within the wait");
+    test_check(test, pty_write(&pty, S("\x1b"), 1000, &err) == ERR_OK, "press escape");
+    test_check(test, read_until(&pty, &output, S("escape\r\n")), "a lone escape after the wait");
+
+    String text = str_repeat(a, S("x"), INPUT_READER_BYTES + 1000);
+    String paste = str_concat(a, str_concat(a, S("\x1b[200~"), text), S("\x1b[201~"));
+    test_check(test, pty_write(&pty, paste, 5000, &err) == ERR_OK, "paste more than the reader holds");
+    String whole = str_format(a, "paste %zu bytes in parts\r\n", text.len);
+    test_check(test, read_until(&pty, &output, whole), "every byte of the paste, in parts");
+    test_check(test, pty_write(&pty, S("q"), 1000, &err) == ERR_OK, "quit");
+    test_check(test, read_until(&pty, &output, S("char q\r\n")), "keys after the paste");
+
+    int exit_code;
+    int signal;
+    if (!wait_for_exit(&pty, &exit_code, &signal)) {
+        Error killed = pty_signal(&pty, PTY_KILL, nullptr);
+        unused(killed);
+        wait_for_exit(&pty, &exit_code, &signal);
+    }
+    pty_close(&pty);
+}
+
 // aborts_on_a_pseudo_terminal runs the test binary's abort_case on a terminal of SIZE.
 static bool aborts_on_a_pseudo_terminal(Test *test, const char *abort_case)
 {
@@ -263,6 +355,7 @@ const TestCase PTY_TESTS[] = {
     { "pty_reports_what_cannot_start", pty_reports_what_cannot_start },
     { "terminal_closes_on_a_pseudo_terminal", terminal_closes_on_a_pseudo_terminal },
     { "terminal_reports_its_size_in_pixels", terminal_reports_its_size_in_pixels },
+    { "input_read_waits_for_escapes_and_splits_long_pastes", input_read_waits_for_escapes_and_splits_long_pastes },
     { "pty_sends_reload_and_quit", pty_sends_reload_and_quit },
     { nullptr, nullptr },
 };
