@@ -51,6 +51,14 @@ TerminalReady terminal_wait(Terminal *terminal, int timeout_ms);
 // terminal_read_byte waits up to timeout_ms for a byte of input; false on
 // timeout or once the terminal has gone away.
 bool terminal_read_byte(Terminal *terminal, int timeout_ms, unsigned char *byte);
+// terminal_suspend stops this process's group as Ctrl-Z does in a shell: it
+// gives the terminal back its own mode, stops, and takes raw mode again once
+// the shell continues the group. Modes the program turned on with escape
+// sequences, such as ANSI_ALT_SCREEN_ON, are its own to turn off before and on
+// again after. The terminal then shows what the shell left, so draw
+// everything again; the next terminal_wait reports resized, since the window
+// may have changed meanwhile.
+void terminal_suspend(Terminal *terminal);
 // terminal_wake makes the current or next terminal_wait return with woken
 // set. Any thread may call it.
 void terminal_wake(Terminal *terminal);
