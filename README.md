@@ -8,7 +8,7 @@ A small foundation library for C: arenas, length-carrying strings, one error mod
 - **Strings as views.** A `String` is a pointer and a length, and every function that allocates one takes an `Arena`.
 - **One error model.** Fallible functions return an `Error` code and can fill in an optional message.
 - **Nothing to install** beyond libc, libm and pthreads, and no global state for the caller to manage. Its libraries, [yyjson](https://github.com/ibireme/yyjson) for JSON, [cyaml](https://github.com/andrewmd5/cyaml) for YAML, [utf8proc](https://github.com/JuliaStrings/utf8proc) for Unicode, [md4c](https://github.com/mity/md4c) for Markdown, [Expat](https://libexpat.github.io) for XML, [llhttp](https://github.com/nodejs/llhttp) for the HTTP server, [c-ares](https://c-ares.org) for DNS and [curl](https://curl.se) on [mbedTLS](https://github.com/Mbed-TLS/mbedtls), [nghttp2](https://nghttp2.org) and [zlib](https://zlib.net) for HTTP, mail and FTP, with [Mozilla's trusted roots](https://curl.se/docs/caextract.html) for systems that have none, are pinned in `deps.lock`, fetched by the build and built into `libmc.a`.
-- **Terminal output** with colours that fall back to what the terminal shows, boxes and joins as in Lip Gloss, spinners, springs, progress bars and lists redrawn in place, and a full-screen cell grid with graphs.
+- **Terminal output** with colours that fall back to what the terminal shows, boxes and joins as in Lip Gloss, spinners, springs, progress bars and lists redrawn in place. Full-screen drawing, the cell grid, panels and graphs, is in [libtui](https://github.com/sangar/libtui).
 - **A platform layer** for the clock, threads, files, directories, processes, environment, signals, sockets, file watching, login services, the terminal, pseudo-terminals and system statistics.
 - **JSON and YAML** parsing into one document tree, and JSON encoding back, with numbers read the same whatever locale the program set.
 
@@ -195,8 +195,7 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/term/input.h` | Keys, mouse and bracketed paste decoded from a terminal's bytes, with key releases from terminals that speak the kitty keyboard protocol, and a reader that waits for the rest of an escape sequence and hands on long pastes in parts |
 | | `mc/term/list.h` | A list to pick from, scrolled to keep the cursor in view |
 | | `mc/term/image.h` | Pictures on terminals that speak the kitty graphics protocol: pixels sent compressed and shown scaled to cells, replaced in place for animation, and deleted |
-| | `mc/term/screen.h` | A full-screen grid of cells that writes only what changed, the way btop draws, and takes styled text too, wrapped as in a log view with the theme's 16 colours |
-| | `mc/term/draw.h`, `history.h` | Panels with titles, meters, braille graphs and sparklines of a history of samples |
+| | `mc/term/history.h` | The newest samples of a series, for graphs and sparklines |
 | | `mc/term/logbuf.h` | A program's terminal output as lines: colours kept, carriage returns rewriting the line, other control dropped |
 
 The header comments document each function's contract.
