@@ -57,6 +57,7 @@ extern char **environ;
 static_assert(sizeof(pthread_mutex_t) <= sizeof(Mutex), "Mutex storage is too small");
 static_assert(sizeof(pthread_cond_t) <= sizeof(Cond), "Cond storage is too small");
 static_assert(sizeof(pthread_t) <= sizeof(Thread), "Thread storage is too small");
+static_assert(sizeof(sigset_t) <= sizeof(SignalMask), "SignalMask storage is too small");
 
 enum { PATH_LIMIT = 4096 };
 
@@ -2307,11 +2308,18 @@ static void stop_and_reload(sigset_t *set)
     sigaddset(set, SIGHUP);
 }
 
-void signals_block(void)
+SignalMask signals_block(void)
 {
     sigset_t set;
     stop_and_reload(&set);
-    pthread_sigmask(SIG_BLOCK, &set, nullptr);
+    SignalMask previous = { 0 };
+    pthread_sigmask(SIG_BLOCK, &set, (sigset_t *)previous.storage);
+    return previous;
+}
+
+void signals_restore(SignalMask previous)
+{
+    pthread_sigmask(SIG_SETMASK, (const sigset_t *)previous.storage, nullptr);
 }
 
 Signal signals_wait(void)

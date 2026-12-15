@@ -308,9 +308,18 @@ String host_short_name(Arena *arena);
 // SIGNAL_KILL is SIGKILL, which can only be sent: signals_wait never reports it.
 typedef enum Signal { SIGNAL_STOP, SIGNAL_RELOAD, SIGNAL_KILL } Signal;
 
+// SignalMask is the set of signals a thread blocks.
+typedef struct SignalMask {
+    alignas(8) unsigned char storage[128];
+} SignalMask;
+
 // signals_block keeps the stop (SIGINT, SIGTERM) and reload (SIGHUP) signals
-// from interrupting any thread; call it before starting threads.
-void signals_block(void);
+// from interrupting any thread; call it before starting threads. It returns
+// the calling thread's mask from before, for signals_restore.
+SignalMask signals_block(void);
+// signals_restore sets the calling thread's mask back to previous, as
+// signals_block returned it on this thread.
+void signals_restore(SignalMask previous);
 // signals_wait blocks until a stop or reload signal arrives.
 Signal signals_wait(void);
 

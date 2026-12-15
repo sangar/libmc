@@ -1108,6 +1108,44 @@ void children_round_trip(void)
     }
 }
 
+static bool same_signals(const sigset_t *a, const sigset_t *b)
+{
+    for (int signal = 1; signal < 32; signal++) {
+        if (sigismember(a, signal) != sigismember(b, signal)) {
+            return false;
+        }
+    }
+    return true;
+}
+
+// signal_mask_round_trip blocks SIGHUP and SIGUSR1, as a caller might have,
+// then blocks the stop and reload signals and restores the mask. It aborts
+// once all were blocked and the mask is back exactly as it was.
+void signal_mask_round_trip(void)
+{
+    sigset_t caller;
+    sigemptyset(&caller);
+    sigaddset(&caller, SIGHUP);
+    sigaddset(&caller, SIGUSR1);
+    pthread_sigmask(SIG_SETMASK, &caller, nullptr);
+    SignalMask previous = signals_block();
+    sigset_t blocked;
+    pthread_sigmask(SIG_BLOCK, nullptr, &blocked);
+    bool all_blocked = sigismember(&blocked, SIGINT) && sigismember(&blocked, SIGTERM) &&
+                       sigismember(&blocked, SIGHUP) && sigismember(&blocked, SIGUSR1);
+    signals_restore(previous);
+    sigset_t restored;
+    pthread_sigmask(SIG_BLOCK, nullptr, &restored);
+    if (all_blocked && same_signals(&restored, &caller)) {
+        abort();
+    }
+}
+
+static void signals_restore_the_mask(Test *test)
+{
+    test_check_aborts(test, "signal_mask_round_trip", "the mask is back as it was, with the caller's own signals");
+}
+
 static void children_start_with_default_signals(Test *test)
 {
     test_check_aborts(test, "children_round_trip", "a child ends on an interrupt its parent blocks");
@@ -1227,6 +1265,7 @@ const TestCase PLATFORM_TESTS[] = {
     { "file_find_upward_climbs", file_find_upward_climbs },
     { "dir_runtime_is_private", dir_runtime_is_private },
     { "signal_watch_calls_back", signal_watch_calls_back },
+    { "signals_restore_the_mask", signals_restore_the_mask },
     { "children_start_with_default_signals", children_start_with_default_signals },
     { "frames_cross_a_socket_whole", frames_cross_a_socket_whole },
     { nullptr, nullptr },
