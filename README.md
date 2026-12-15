@@ -148,7 +148,7 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/platform/poll.h` | An event loop's wait on many sockets, on kqueue and epoll, with a wake from other threads; the `net_try_*` calls move bytes without waiting |
 | | `mc/platform/watch.h` | Recursive file watching on FSEvents and inotify, in settled batches of paths |
 | | `mc/platform/service.h` | Per-user login services: launchd agents and systemd user units |
-| | `mc/platform/terminal.h` | The controlling terminal in raw mode, its size in cells and pixels and the width of any terminal descriptor, and waits that wake on input, resizes or another thread |
+| | `mc/platform/terminal.h` | The controlling terminal in raw mode, its size in cells and pixels and the width of any terminal descriptor, waits that wake on input, resizes or another thread, and suspending as Ctrl-Z does |
 | | `mc/platform/pty.h` | Programs run on a pseudo-terminal of their own: output, typed input, resizing in cells and pixels, signals to the whole process group |
 | | `mc/platform/sysinfo.h` | CPU ticks per core, memory, swap, network bytes, load and uptime, the CPU time and memory of a process group, and the busy share and rates between two samples |
 | | `mc/platform/procinfo.h` | TCP and UDP sockets with the processes that hold them, a process's command line, working directory, group and open files, and account names |
@@ -188,11 +188,11 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/log/logfile.h` | Lines appended to a file after their time, rotated at a size limit |
 | term | `mc/term/color.h` | RGB, three-stop gradients, the nearest of the 256 or 16 xterm colours, `#rrggbb` and xterm numbers |
 | | `mc/term/style.h` | Colour depth from the terminal and `NO_COLOR`, `FORCE_COLOR`, `COLORTERM` and `TERM`; styled and gradient text that falls back to what the terminal shows |
-| | `mc/term/ansi.h` | Width, truncation and stripping of text with escape sequences in it |
+| | `mc/term/ansi.h` | Width, truncation and stripping of text with escape sequences in it, and the escapes that turn on and off the alternate screen, the cursor, autowrap, the mouse, bracketed paste and synchronized output |
 | | `mc/term/live.h` | A region redrawn in place below the prompt: only changed lines, cut to the width, one synchronized update a frame |
 | | `mc/term/layout.h` | Boxes with borders, padding, margins and alignment, and blocks joined side by side or above each other, as Lip Gloss does |
-| | `mc/term/spinner.h`, `spring.h`, `progress.h` | Spinners from cli-spinners, damped springs as in Harmonica, progress bars in eighths of a column |
-| | `mc/term/input.h` | Keys, mouse and bracketed paste decoded from a terminal's bytes, with key releases from terminals that speak the kitty keyboard protocol |
+| | `mc/term/spinner.h`, `spring.h`, `ease.h`, `progress.h` | Spinners from cli-spinners, damped springs as in Harmonica, easing and waves, progress bars in eighths of a column |
+| | `mc/term/input.h` | Keys, mouse and bracketed paste decoded from a terminal's bytes, with key releases from terminals that speak the kitty keyboard protocol, and a reader that waits for the rest of an escape sequence and hands on long pastes in parts |
 | | `mc/term/list.h` | A list to pick from, scrolled to keep the cursor in view |
 | | `mc/term/image.h` | Pictures on terminals that speak the kitty graphics protocol: pixels sent compressed and shown scaled to cells, replaced in place for animation, and deleted |
 | | `mc/term/screen.h` | A full-screen grid of cells that writes only what changed, the way btop draws, and takes styled text too, wrapped as in a log view with the theme's 16 colours |
