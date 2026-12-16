@@ -92,6 +92,30 @@ static void unicode_normalizes_and_cases(Test *test)
     test_check_str(test, unicode_nfc(a, invalid), S("a\xEF\xBF\xBDz"), "nfc replaces malformed bytes too");
 }
 
+static void unicode_steps_by_character(Test *test)
+{
+    // One of each: ASCII, a decomposed å, CRLF, two flags, a family joined by
+    // ZWJ, a waving hand with a skin tone, Hangul jamo and a malformed byte.
+    static const char *const characters[] = {
+        "x", "a\xCC\x8A", "\r\n", "🇳🇴", "🇸🇪", "👨\xE2\x80\x8D👩\xE2\x80\x8D👧", "👋🏽", "\xE1\x84\x92\xE1\x85\xA1", "\xFF", "ø", "y",
+    };
+    Arena *a = test->arena;
+    StringBuilder builder = str_builder_create(a, 128);
+    for (size_t i = 0; i < countof(characters); i++) {
+        str_builder_append(&builder, S(characters[i]));
+    }
+    String text = str_builder_finish(&builder);
+    size_t at = 0;
+    for (size_t i = 0; i < countof(characters); i++) {
+        size_t next = unicode_grapheme_next(text, at);
+        test_check_str(test, str_slice(text, at, next), S(characters[i]), "next steps over one character");
+        test_check(test, unicode_grapheme_previous(text, next) == at, "previous steps back over it");
+        at = next;
+    }
+    test_check(test, at == text.len && unicode_grapheme_next(text, at) == at && unicode_grapheme_previous(text, 0) == 0,
+               "both stop at the ends");
+}
+
 static void unicode_sorts_norwegian(Test *test)
 {
     Arena *a = test->arena;
@@ -422,6 +446,7 @@ const TestCase TEXT_TESTS[] = {
     { "utf8_converts_latin1", utf8_converts_latin1 },
     { "utf8_measures_terminal_columns", utf8_measures_terminal_columns },
     { "unicode_normalizes_and_cases", unicode_normalizes_and_cases },
+    { "unicode_steps_by_character", unicode_steps_by_character },
     { "unicode_sorts_norwegian", unicode_sorts_norwegian },
     { "glob_matches_paths", glob_matches_paths },
     { "path_lexical_operations", path_lexical_operations },

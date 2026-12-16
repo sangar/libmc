@@ -65,6 +65,47 @@ String unicode_nfc(Arena *arena, String s)
     return (String){ .data = (const char *)buffer, .len = (size_t)written };
 }
 
+size_t unicode_grapheme_next(String s, size_t at)
+{
+    if (at >= s.len) {
+        return s.len;
+    }
+    uint32_t before;
+    utf8_decode(s, &at, &before);
+    utf8proc_int32_t state = 0;
+    while (at < s.len) {
+        size_t next = at;
+        uint32_t codepoint;
+        utf8_decode(s, &next, &codepoint);
+        if (utf8proc_grapheme_break_stateful((utf8proc_int32_t)before, (utf8proc_int32_t)codepoint, &state)) {
+            break;
+        }
+        before = codepoint;
+        at = next;
+    }
+    return at;
+}
+
+size_t unicode_grapheme_previous(String s, size_t at)
+{
+    // Whether a flag or a joined emoji ends at at depends on what is before
+    // it, so count from a break that depends on nothing: between two ASCII
+    // characters, unless they are a CRLF.
+    size_t start = at > 0 ? at - 1 : 0;
+    while (start > 0) {
+        unsigned char before = (unsigned char)s.data[start - 1];
+        unsigned char after = (unsigned char)s.data[start];
+        if (before < 0x80 && after < 0x80 && !(before == '\r' && after == '\n')) {
+            break;
+        }
+        start--;
+    }
+    for (size_t next = start; next < at; next = unicode_grapheme_next(s, next)) {
+        start = next;
+    }
+    return start;
+}
+
 String unicode_lower(Arena *arena, String s)
 {
     return map_code_points(arena, s, unicode_lower_codepoint);

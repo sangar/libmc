@@ -21,6 +21,15 @@ uint32_t unicode_lower_codepoint(uint32_t codepoint);
 // through unicode_nfc first.
 bool unicode_equal_ignore_case(String a, String b);
 
+// unicode_grapheme_next is where the character at offset at ends: the code
+// points a reader takes for one, such as a letter and its combining marks, a
+// flag or an emoji with its modifiers, by Unicode's extended grapheme
+// clusters. unicode_grapheme_previous is where the character before at
+// starts. An editor whose cursor moves by them never splits a character.
+// at must be 0, s.len or an offset either returned.
+size_t unicode_grapheme_next(String s, size_t at);
+size_t unicode_grapheme_previous(String s, size_t at);
+
 // unicode_compare_norwegian orders by code point, a shorter prefix first, as
 // str_compare does, except that Æ, Ø and Å follow Z and æ, ø and å follow z,
 // the Danish and Norwegian alphabet: "a" < "z" < "æ" < "ø" < "å". Like
