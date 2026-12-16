@@ -181,6 +181,38 @@ void terminal_size_round_trip(void)
     }
 }
 
+// terminal_reads_lines runs stty on the controlling terminal and reports
+// whether it reads lines, as a shell's terminal does.
+static bool terminal_reads_lines(Arena *arena)
+{
+    const char *const args[] = { "/bin/sh", "-c", "stty -a | grep -q -- '-icanon'" };
+    int raw = 1;
+    Error ran = process_run_interactive(arena, strlist_of(arena, countof(args), args), &raw, nullptr);
+    return ran == ERR_OK && raw != 0;
+}
+
+// terminal_lend_round_trip aborts only if a program it lends the controlling
+// terminal to reads lines from it, and one run before and after does not.
+void terminal_lend_round_trip(void)
+{
+    Terminal *terminal;
+    if (terminal_open(&terminal, nullptr) != ERR_OK) {
+        return;
+    }
+    Arena *arena = arena_create(0);
+    bool before = terminal_reads_lines(arena);
+    terminal_lend(terminal);
+    bool lent = terminal_reads_lines(arena);
+    terminal_reclaim(terminal);
+    bool after = terminal_reads_lines(arena);
+    bool redraws = terminal_wait(terminal, OUTPUT_DEADLINE_MS).resized;
+    terminal_close(terminal);
+    arena_destroy(arena);
+    if (!before && lent && !after && redraws) {
+        abort();
+    }
+}
+
 static bool reader_is_clear(const InputReader *reader)
 {
     bool clear = true;
@@ -322,6 +354,12 @@ static void terminal_closes_on_a_pseudo_terminal(Test *test)
     test_check(test, aborts_on_a_pseudo_terminal(test, "terminal_round_trip"), "terminal_close returns");
 }
 
+static void terminal_is_lent_to_a_program(Test *test)
+{
+    test_check(test, aborts_on_a_pseudo_terminal(test, "terminal_lend_round_trip"),
+               "line mode while it is lent, raw mode and a redraw after");
+}
+
 static void terminal_reports_its_size_in_pixels(Test *test)
 {
     test_check(test, aborts_on_a_pseudo_terminal(test, "terminal_size_round_trip"), "columns, rows and pixels");
@@ -377,6 +415,7 @@ const TestCase PTY_TESTS[] = {
     { "pty_reports_what_cannot_start", pty_reports_what_cannot_start },
     { "terminal_closes_on_a_pseudo_terminal", terminal_closes_on_a_pseudo_terminal },
     { "terminal_reports_its_size_in_pixels", terminal_reports_its_size_in_pixels },
+    { "terminal_is_lent_to_a_program", terminal_is_lent_to_a_program },
     { "input_read_waits_for_escapes_and_splits_long_pastes", input_read_waits_for_escapes_and_splits_long_pastes },
     { "pty_sends_reload_and_quit", pty_sends_reload_and_quit },
     { nullptr, nullptr },

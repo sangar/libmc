@@ -148,7 +148,7 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/platform/poll.h` | An event loop's wait on many sockets, on kqueue and epoll, with a wake from other threads; the `net_try_*` calls move bytes without waiting |
 | | `mc/platform/watch.h` | Recursive file watching on FSEvents and inotify, in settled batches of paths |
 | | `mc/platform/service.h` | Per-user login services: launchd agents and systemd user units |
-| | `mc/platform/terminal.h` | The controlling terminal in raw mode, its size in cells and pixels and the width of any terminal descriptor, waits that wake on input, resizes or another thread, and suspending as Ctrl-Z does |
+| | `mc/platform/terminal.h` | The controlling terminal in raw mode, its size in cells and pixels and the width of any terminal descriptor, waits that wake on input, resizes or another thread, suspending as Ctrl-Z does, and lending the terminal to a program such as an editor |
 | | `mc/platform/pty.h` | Programs run on a pseudo-terminal of their own: output, typed input, resizing in cells and pixels, signals to the whole process group |
 | | `mc/platform/sysinfo.h` | CPU ticks per core, memory, swap, network bytes, load and uptime, the CPU time and memory of a process group, and the busy share and rates between two samples |
 | | `mc/platform/procinfo.h` | TCP and UDP sockets with the processes that hold them, a process's command line, working directory, group and open files, and account names |

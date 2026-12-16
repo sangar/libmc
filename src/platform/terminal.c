@@ -47,6 +47,12 @@ static void notify(Terminal *terminal)
     unused(written);
 }
 
+static void report_resized(Terminal *terminal)
+{
+    atomic_store(&terminal->resized, true);
+    notify(terminal);
+}
+
 static void window_change_only(sigset_t *set)
 {
     sigemptyset(set);
@@ -66,8 +72,7 @@ static void *take_resizes(void *argument)
         if (atomic_load(&terminal->closing)) {
             return nullptr;
         }
-        atomic_store(&terminal->resized, true);
-        notify(terminal);
+        report_resized(terminal);
     }
 }
 
@@ -81,7 +86,7 @@ static void keep_window_changes(int number)
     unused(number);
 }
 
-static void enter_raw_mode(int fd, const struct termios *saved)
+static void enter_raw_mode(int fd, const struct termios *saved, int when)
 {
     struct termios raw = *saved;
     raw.c_iflag &= ~(tcflag_t)(BRKINT | ICRNL | INPCK | ISTRIP | IXON);
@@ -90,7 +95,7 @@ static void enter_raw_mode(int fd, const struct termios *saved)
     raw.c_lflag &= ~(tcflag_t)(ECHO | ICANON | IEXTEN | ISIG);
     raw.c_cc[VMIN] = 1;
     raw.c_cc[VTIME] = 0;
-    tcsetattr(fd, TCSAFLUSH, &raw);
+    tcsetattr(fd, when, &raw);
 }
 
 static bool open_wake_pipe(Terminal *terminal)
@@ -149,7 +154,7 @@ Error terminal_open(Terminal **terminal, Err *err)
         arena_destroy(arena);
         return e;
     }
-    enter_raw_mode(fd, &saved);
+    enter_raw_mode(fd, &saved, TCSAFLUSH);
     *terminal = opened;
     return ERR_OK;
 }
@@ -252,9 +257,19 @@ void terminal_suspend(Terminal *terminal)
 {
     tcsetattr(terminal->fd, TCSAFLUSH, &terminal->saved);
     kill(0, SIGTSTP);
-    enter_raw_mode(terminal->fd, &terminal->saved);
-    atomic_store(&terminal->resized, true);
-    notify(terminal);
+    enter_raw_mode(terminal->fd, &terminal->saved, TCSAFLUSH);
+    report_resized(terminal);
+}
+
+void terminal_lend(Terminal *terminal)
+{
+    tcsetattr(terminal->fd, TCSADRAIN, &terminal->saved);
+}
+
+void terminal_reclaim(Terminal *terminal)
+{
+    enter_raw_mode(terminal->fd, &terminal->saved, TCSADRAIN);
+    report_resized(terminal);
 }
 
 void terminal_wake(Terminal *terminal)
