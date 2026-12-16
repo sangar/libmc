@@ -68,7 +68,9 @@ typedef struct Event {
 // input_decode decodes the event at the start of bytes and stores how many
 // bytes it took. It returns false when bytes hold only the start of an event
 // and more may follow; with complete set, nothing more will come, so a lone
-// escape is the escape key. bytes must not be empty.
+// escape is the escape key. Escape pressed twice is two escapes, but an
+// escape before an arrow's or another key's sequence is alt with that key.
+// bytes must not be empty.
 bool input_decode(String bytes, bool complete, Event *event, size_t *used);
 
 // A paste longer than what is read at once arrives in parts: input_decode
@@ -120,3 +122,8 @@ typedef struct InputReader {
 // false when none has arrived. It waits only for the rest of an escape
 // sequence. event->raw stays valid until the next call.
 bool input_read(InputReader *reader, Terminal *terminal, Event *event);
+// input_discard forgets what has been read but not yet handed on, and clears
+// every byte it holds, event->raw too. Call it after reading a secret, so
+// that no copy stays here and what was typed or pasted behind it is not taken
+// for more input. The rest of a paste under way still comes as one.
+void input_discard(InputReader *reader);

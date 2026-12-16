@@ -245,13 +245,18 @@ static bool decode_string(String bytes, bool complete, Event *event, size_t *use
     return true;
 }
 
+static bool lone_escape(String bytes, Event *event, size_t *used)
+{
+    *used = 1;
+    *event = plain(KEY_ESCAPE, str_slice(bytes, 0, 1));
+    return true;
+}
+
 // decode_escape decodes what starts with ESC.
 static bool decode_escape(String bytes, bool complete, Event *event, size_t *used)
 {
     if (bytes.len == 1) {
-        *used = 1;
-        *event = plain(KEY_ESCAPE, bytes);
-        return complete;
+        return complete && lone_escape(bytes, event, used);
     }
     char second = bytes.data[1];
     if (str_starts_with(bytes, PASTE_START)) {
@@ -281,10 +286,18 @@ static bool decode_escape(String bytes, bool complete, Event *event, size_t *use
         *event = plain(KEY_UNKNOWN, bytes);
         return true;
     }
-    // ESC followed by a key is that key with alt.
+    // ESC followed by a key is that key with alt, and by a key's escape
+    // sequence too, as some terminals send alt-up. Before anything else that
+    // starts with ESC it is the escape key, such as when pressed twice.
+    if (second == ESC && (bytes.len > 2 ? bytes.data[2] != '[' && bytes.data[2] != 'O' : complete)) {
+        return lone_escape(bytes, event, used);
+    }
     size_t rest_used;
     if (!input_decode(str_slice(bytes, 1, bytes.len), complete, event, &rest_used)) {
         return false;
+    }
+    if (second == ESC && event->key >= KEY_MOUSE) { // not a key
+        return lone_escape(bytes, event, used);
     }
     *used = rest_used + 1;
     event->alt = true;
@@ -294,7 +307,7 @@ static bool decode_escape(String bytes, bool complete, Event *event, size_t *use
 
 bool input_string_continues(Event event)
 {
-    String raw = str_starts_with(event.raw, S("\x1b\x1b")) ? str_slice(event.raw, 1, event.raw.len) : event.raw;
+    String raw = event.raw;
     return event.key == KEY_UNKNOWN && raw.len > 2 && raw.data[0] == ESC && starts_string(raw.data[1]) &&
            !str_ends_with(raw, S("\a")) && !str_ends_with(raw, S("\x1b\\"));
 }
@@ -454,3 +467,9 @@ bool input_read(InputReader *reader, Terminal *terminal, Event *event)
     return true;
 }
 
+void input_discard(InputReader *reader)
+{
+    memset(reader->bytes, 0, sizeof reader->bytes);
+    reader->len = 0;
+    reader->at = 0;
+}

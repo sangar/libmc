@@ -181,8 +181,18 @@ void terminal_size_round_trip(void)
     }
 }
 
+static bool reader_is_clear(const InputReader *reader)
+{
+    bool clear = true;
+    for (size_t i = 0; i < sizeof reader->bytes; i++) {
+        clear = clear && reader->bytes[i] == 0;
+    }
+    return clear;
+}
+
 // input_read_transcript writes ready, then a line for each event it reads
-// from the controlling terminal, a paste once it has all of it, until q.
+// from the controlling terminal, a paste once it has all of it, until q. It
+// discards what came with a !.
 void input_read_transcript(void)
 {
     Terminal *terminal;
@@ -202,6 +212,11 @@ void input_read_transcript(void)
             if (event.key == KEY_CHAR) {
                 quit = event.codepoint == 'q';
                 line = str_format(arena, "char %c", (char)event.codepoint);
+                if (event.codepoint == '!') {
+                    input_discard(reader);
+                    written = terminal_write(terminal, reader_is_clear(reader) ? S("cleared\r\n") : S("kept\r\n"), nullptr);
+                    continue;
+                }
             } else if (event.key == KEY_UP || event.key == KEY_DOWN || event.key == KEY_ESCAPE) {
                 line = event.key == KEY_UP ? S("up") : event.key == KEY_DOWN ? S("down") : S("escape");
             } else if (event.key == KEY_PASTE) {
@@ -253,6 +268,13 @@ static void input_read_waits_for_escapes_and_splits_long_pastes(Test *test)
     test_check(test, read_until(&pty, &output, S("down\r\n")), "the rest arriving within the wait");
     test_check(test, pty_write(&pty, S("\x1b"), 1000, &err) == ERR_OK, "press escape");
     test_check(test, read_until(&pty, &output, S("escape\r\n")), "a lone escape after the wait");
+
+    test_check(test, pty_write(&pty, S("\x1b\x1b"), 1000, &err) == ERR_OK, "press escape twice");
+    test_check(test, read_until(&pty, &output, S("escape\r\nescape\r\nescape\r\n")), "both, not alt-escape");
+    test_check(test, pty_write(&pty, S("s!secret\r"), 1000, &err) == ERR_OK, "type behind a !");
+    test_check(test, read_until(&pty, &output, S("char s\r\ncleared\r\n")), "discarding clears the buffer");
+    test_check(test, pty_write(&pty, S("b"), 1000, &err) == ERR_OK, "type on");
+    test_check(test, read_until(&pty, &output, S("cleared\r\nchar b\r\n")), "and what was typed behind it never comes");
 
     String text = str_repeat(a, S("x"), INPUT_READER_BYTES + 1000);
     String paste = str_concat(a, str_concat(a, S("\x1b[200~"), text), S("\x1b[201~"));
