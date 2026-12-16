@@ -1088,6 +1088,35 @@ void signal_watch_round_trip(void)
     }
 }
 
+static void *give_up(void *argument)
+{
+    clock_sleep_ms(5000);
+    _Exit(1);
+}
+
+// ignored_reload_round_trip stops a watch in a process that ignores SIGHUP, as
+// one started by nohup does. It aborts once the watch has ended and SIGHUP is
+// still ignored, and gives up on a watch that never does.
+void ignored_reload_round_trip(void)
+{
+    signal(SIGHUP, SIG_IGN);
+    signals_block();
+    Thread deadline;
+    if (thread_start(&deadline, give_up, nullptr, nullptr) != ERR_OK) {
+        return;
+    }
+    atomic_int heard;
+    atomic_init(&heard, 0);
+    SignalWatch *watch;
+    if (signal_watch_start(on_signal, &heard, &watch, nullptr) != ERR_OK) {
+        return;
+    }
+    signal_watch_stop(watch);
+    if (signal(SIGHUP, SIG_DFL) == SIG_IGN && atomic_load(&heard) == 0) {
+        abort();
+    }
+}
+
 // children_round_trip blocks the signals, as a program that watches them
 // does, and runs children that interrupt themselves. It aborts once the
 // interrupt ended both: a child that inherited the blocked signals would
@@ -1154,6 +1183,11 @@ static void children_start_with_default_signals(Test *test)
 static void signal_watch_calls_back(Test *test)
 {
     test_check_aborts(test, "signal_watch_round_trip", "a stop signal reaches the callback, and the watch stops");
+}
+
+static void signal_watch_stops_with_reload_ignored(Test *test)
+{
+    test_check_aborts(test, "ignored_reload_round_trip", "the watch stops, and SIGHUP is still ignored");
 }
 
 // reaper_round_trip starts a detached child, whose reaper thread outlives the
@@ -1265,6 +1299,7 @@ const TestCase PLATFORM_TESTS[] = {
     { "file_find_upward_climbs", file_find_upward_climbs },
     { "dir_runtime_is_private", dir_runtime_is_private },
     { "signal_watch_calls_back", signal_watch_calls_back },
+    { "signal_watch_stops_with_reload_ignored", signal_watch_stops_with_reload_ignored },
     { "signals_restore_the_mask", signals_restore_the_mask },
     { "children_start_with_default_signals", children_start_with_default_signals },
     { "frames_cross_a_socket_whole", frames_cross_a_socket_whole },

@@ -37,6 +37,7 @@ void terminal_round_trip(void);
 void terminal_size_round_trip(void);
 void terminal_lend_round_trip(void);
 void signal_watch_round_trip(void);
+void ignored_reload_round_trip(void);
 void signal_mask_round_trip(void);
 void reaper_round_trip(void);
 void children_round_trip(void);

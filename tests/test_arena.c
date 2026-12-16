@@ -144,6 +144,7 @@ const AbortCase ABORT_CASES[] = {
     { "terminal_size_round_trip", terminal_size_round_trip },
     { "terminal_lend_round_trip", terminal_lend_round_trip },
     { "signal_watch_round_trip", signal_watch_round_trip },
+    { "ignored_reload_round_trip", ignored_reload_round_trip },
     { "signal_mask_round_trip", signal_mask_round_trip },
     { "reaper_round_trip", reaper_round_trip },
     { "children_round_trip", children_round_trip },
