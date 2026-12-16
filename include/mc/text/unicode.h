@@ -29,6 +29,11 @@ bool unicode_equal_ignore_case(String a, String b);
 // at must be 0, s.len or an offset either returned.
 size_t unicode_grapheme_next(String s, size_t at);
 size_t unicode_grapheme_previous(String s, size_t at);
+// unicode_width is the number of terminal columns s takes where each of those
+// characters is drawn as one: at most two, so a family of joined emoji takes
+// two, where utf8_width counts every member. A symbol that U+FE0F turns into
+// an emoji takes two as well.
+size_t unicode_width(String s);
 
 // unicode_compare_norwegian orders by code point, a shorter prefix first, as
 // str_compare does, except that Æ, Ø and Å follow Z and æ, ø and å follow z,
