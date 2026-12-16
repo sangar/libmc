@@ -5,6 +5,8 @@
 #include "mc/text/utf8.h"
 #include "utf8proc.h"
 
+enum { EMOJI_SELECTOR = 0xFE0F };
+
 uint32_t unicode_lower_codepoint(uint32_t codepoint)
 {
     return (uint32_t)utf8proc_tolower((utf8proc_int32_t)codepoint);
@@ -63,6 +65,75 @@ String unicode_nfc(Arena *arena, String s)
         abort();
     }
     return (String){ .data = (const char *)buffer, .len = (size_t)written };
+}
+
+// ascii_break reports whether at is between two ASCII characters that are
+// not a CRLF, where a character ends whatever is around it.
+static bool ascii_break(String s, size_t at)
+{
+    unsigned char before = (unsigned char)s.data[at - 1];
+    unsigned char after = (unsigned char)s.data[at];
+    return before < 0x80 && after < 0x80 && !(before == '\r' && after == '\n');
+}
+
+size_t unicode_grapheme_next(String s, size_t at)
+{
+    if (at >= s.len) {
+        return s.len;
+    }
+    if (at + 1 < s.len && ascii_break(s, at + 1)) {
+        return at + 1;
+    }
+    uint32_t before;
+    utf8_decode(s, &at, &before);
+    utf8proc_int32_t state = 0;
+    while (at < s.len) {
+        size_t next = at;
+        uint32_t codepoint;
+        utf8_decode(s, &next, &codepoint);
+        if (utf8proc_grapheme_break_stateful((utf8proc_int32_t)before, (utf8proc_int32_t)codepoint, &state)) {
+            break;
+        }
+        before = codepoint;
+        at = next;
+    }
+    return at;
+}
+
+size_t unicode_grapheme_previous(String s, size_t at)
+{
+    // Whether a flag or a joined emoji ends at at depends on what is before
+    // it, so count from a break that depends on nothing.
+    size_t start = at > 0 ? at - 1 : 0;
+    while (start > 0 && !ascii_break(s, start)) {
+        start--;
+    }
+    for (size_t next = start; next < at; next = unicode_grapheme_next(s, next)) {
+        start = next;
+    }
+    return start;
+}
+
+static size_t grapheme_width(String grapheme)
+{
+    size_t width = 0;
+    for (size_t position = 0; position < grapheme.len;) {
+        uint32_t codepoint;
+        utf8_decode(grapheme, &position, &codepoint);
+        width += codepoint == EMOJI_SELECTOR ? width : (size_t)utf8_codepoint_width(codepoint);
+    }
+    return width < 2 ? width : 2;
+}
+
+size_t unicode_width(String s)
+{
+    size_t width = 0;
+    for (size_t at = 0; at < s.len;) {
+        size_t next = unicode_grapheme_next(s, at);
+        width += grapheme_width(str_slice(s, at, next));
+        at = next;
+    }
+    return width;
 }
 
 String unicode_lower(Arena *arena, String s)

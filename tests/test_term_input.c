@@ -31,6 +31,24 @@ static void input_decodes_keys(Test *test)
     test_check_str(test, event.raw, S("\x1bx"), "raw keeps the bytes to pass on");
 }
 
+static void input_tells_escape_from_alt(Test *test)
+{
+    size_t used;
+    Event event = decode_event(test, "\x1b\x1b", &used);
+    test_check(test, event.key == KEY_ESCAPE && !event.alt && used == 1, "escape pressed twice is two escapes");
+    event = decode_event(test, "\x1b\x1b\x1b", &used);
+    test_check(test, event.key == KEY_ESCAPE && !event.alt && used == 1, "and pressed three times three");
+    event = decode_event(test, "\x1b\x1b[A", &used);
+    test_check(test, event.key == KEY_UP && event.alt && used == 4, "escape before an arrow's sequence is alt-up");
+    event = decode_event(test, "\x1b\x1b[200~pasted\x1b[201~", &used);
+    test_check(test, event.key == KEY_ESCAPE && used == 1, "escape before a paste is the escape key");
+    event = decode_event(test, "\x1b\x1b[<64;1;1M", &used);
+    test_check(test, event.key == KEY_ESCAPE && used == 1, "and before the wheel");
+    event = decode_event(test, "\x1b\x1b]11;rgb:0/0/0\a", &used);
+    test_check(test, event.key == KEY_ESCAPE && used == 1, "and before a terminal's reply");
+    test_check(test, !input_decode(S("\x1b\x1b"), false, &event, &used), "two escapes may start alt-up");
+}
+
 static void input_waits_for_the_rest_of_a_sequence(Test *test)
 {
     Event event;
@@ -155,6 +173,7 @@ const TestCase TERM_INPUT_TESTS[] = {
     { "input_decodes_kitty_keys", input_decodes_kitty_keys },
     { "input_decodes_terminal_strings_and_focus", input_decodes_terminal_strings_and_focus },
     { "input_decodes_keys", input_decodes_keys },
+    { "input_tells_escape_from_alt", input_tells_escape_from_alt },
     { "input_waits_for_the_rest_of_a_sequence", input_waits_for_the_rest_of_a_sequence },
     { "input_decodes_mouse_and_paste", input_decodes_mouse_and_paste },
     { "input_takes_a_paste_in_parts", input_takes_a_paste_in_parts },

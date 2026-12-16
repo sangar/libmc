@@ -92,6 +92,43 @@ static void unicode_normalizes_and_cases(Test *test)
     test_check_str(test, unicode_nfc(a, invalid), S("a\xEF\xBF\xBDz"), "nfc replaces malformed bytes too");
 }
 
+static void unicode_steps_by_character(Test *test)
+{
+    // One of each: ASCII, a decomposed å, CRLF, two flags, a family joined by
+    // ZWJ, a waving hand with a skin tone, Hangul jamo and a malformed byte.
+    static const char *const characters[] = {
+        "x", "a\xCC\x8A", "\r\n", "🇳🇴", "🇸🇪", "👨\xE2\x80\x8D👩\xE2\x80\x8D👧", "👋🏽", "\xE1\x84\x92\xE1\x85\xA1", "\xFF", "ø", "y",
+    };
+    Arena *a = test->arena;
+    StringBuilder builder = str_builder_create(a, 128);
+    for (size_t i = 0; i < countof(characters); i++) {
+        str_builder_append(&builder, S(characters[i]));
+    }
+    String text = str_builder_finish(&builder);
+    size_t at = 0;
+    for (size_t i = 0; i < countof(characters); i++) {
+        size_t next = unicode_grapheme_next(text, at);
+        test_check_str(test, str_slice(text, at, next), S(characters[i]), "next steps over one character");
+        test_check(test, unicode_grapheme_previous(text, next) == at, "previous steps back over it");
+        at = next;
+    }
+    test_check(test, at == text.len && unicode_grapheme_next(text, at) == at && unicode_grapheme_previous(text, 0) == 0,
+               "both stop at the ends");
+}
+
+static void unicode_measures_characters(Test *test)
+{
+    test_check(test, unicode_width(S("blåbær 日本 🎉")) == 14, "a character of one code point takes its own columns");
+    test_check(test, unicode_width(S("bla\xCC\x8A")) == 3, "a combining mark adds none");
+    test_check(test, unicode_width(S("👨\xE2\x80\x8D👩\xE2\x80\x8D👧")) == 2, "a joined family is one emoji");
+    test_check(test, unicode_width(S("👋🏽🇳🇴")) == 4, "as are one with a skin tone and a flag");
+    test_check(test, unicode_width(S("\xE2\x9D\xA4\xEF\xB8\x8F" "1\xEF\xB8\x8F\xE2\x83\xA3")) == 4,
+               "a variation selector makes a symbol and a keycap emoji");
+    test_check(test, unicode_width(S("\xE0\xA4\x95\xE0\xA4\xBE")) == 2, "a spacing mark takes a column");
+    test_check(test, unicode_width(S("\r\n\x1B\xE2\x80\x8D")) == 0, "controls and a lone joiner take none");
+    test_check(test, unicode_width((String){ "\xFF\xCC\x8A", 3 }) == 1, "a malformed byte counts as U+FFFD");
+}
+
 static void unicode_sorts_norwegian(Test *test)
 {
     Arena *a = test->arena;
@@ -422,6 +459,8 @@ const TestCase TEXT_TESTS[] = {
     { "utf8_converts_latin1", utf8_converts_latin1 },
     { "utf8_measures_terminal_columns", utf8_measures_terminal_columns },
     { "unicode_normalizes_and_cases", unicode_normalizes_and_cases },
+    { "unicode_steps_by_character", unicode_steps_by_character },
+    { "unicode_measures_characters", unicode_measures_characters },
     { "unicode_sorts_norwegian", unicode_sorts_norwegian },
     { "glob_matches_paths", glob_matches_paths },
     { "path_lexical_operations", path_lexical_operations },

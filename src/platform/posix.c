@@ -2375,9 +2375,14 @@ Error signal_watch_start(void (*on_signal)(void *context, Signal signal), void *
 
 void signal_watch_stop(SignalWatch *watch)
 {
+    // macOS drops a signal the process ignores, as under nohup, even when a thread waits for it.
+    const struct sigaction standard = { .sa_handler = SIG_DFL };
+    struct sigaction before;
+    sigaction(SIGHUP, &standard, &before);
     atomic_store(&watch->closing, true);
     pthread_kill(*as_thread(&watch->thread), SIGHUP);
     thread_join(&watch->thread);
+    sigaction(SIGHUP, &before, nullptr);
     arena_destroy(watch->arena);
 }
 

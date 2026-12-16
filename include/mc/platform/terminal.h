@@ -59,6 +59,13 @@ bool terminal_read_byte(Terminal *terminal, int timeout_ms, unsigned char *byte)
 // everything again; the next terminal_wait reports resized, since the window
 // may have changed meanwhile.
 void terminal_suspend(Terminal *terminal);
+// terminal_lend gives the terminal its own mode back for a program run on it,
+// such as an editor, and terminal_reclaim takes raw mode again once that has
+// ended. What was typed ahead stays for whoever reads next. In between, use
+// terminal for nothing else. As with terminal_suspend, the program's own
+// modes are its to turn off and on, and the next terminal_wait reports resized.
+void terminal_lend(Terminal *terminal);
+void terminal_reclaim(Terminal *terminal);
 // terminal_wake makes the current or next terminal_wait return with woken
 // set. Any thread may call it.
 void terminal_wake(Terminal *terminal);

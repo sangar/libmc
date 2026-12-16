@@ -181,8 +181,50 @@ void terminal_size_round_trip(void)
     }
 }
 
+// terminal_reads_lines runs stty on the controlling terminal and reports
+// whether it reads lines, as a shell's terminal does.
+static bool terminal_reads_lines(Arena *arena)
+{
+    const char *const args[] = { "/bin/sh", "-c", "stty -a | grep -q -- '-icanon'" };
+    int raw = 1;
+    Error ran = process_run_interactive(arena, strlist_of(arena, countof(args), args), &raw, nullptr);
+    return ran == ERR_OK && raw != 0;
+}
+
+// terminal_lend_round_trip aborts only if a program it lends the controlling
+// terminal to reads lines from it, and one run before and after does not.
+void terminal_lend_round_trip(void)
+{
+    Terminal *terminal;
+    if (terminal_open(&terminal, nullptr) != ERR_OK) {
+        return;
+    }
+    Arena *arena = arena_create(0);
+    bool before = terminal_reads_lines(arena);
+    terminal_lend(terminal);
+    bool lent = terminal_reads_lines(arena);
+    terminal_reclaim(terminal);
+    bool after = terminal_reads_lines(arena);
+    bool redraws = terminal_wait(terminal, OUTPUT_DEADLINE_MS).resized;
+    terminal_close(terminal);
+    arena_destroy(arena);
+    if (!before && lent && !after && redraws) {
+        abort();
+    }
+}
+
+static bool reader_is_clear(const InputReader *reader)
+{
+    bool clear = true;
+    for (size_t i = 0; i < sizeof reader->bytes; i++) {
+        clear = clear && reader->bytes[i] == 0;
+    }
+    return clear;
+}
+
 // input_read_transcript writes ready, then a line for each event it reads
-// from the controlling terminal, a paste once it has all of it, until q.
+// from the controlling terminal, a paste once it has all of it, until q. It
+// discards what came with a !.
 void input_read_transcript(void)
 {
     Terminal *terminal;
@@ -202,6 +244,11 @@ void input_read_transcript(void)
             if (event.key == KEY_CHAR) {
                 quit = event.codepoint == 'q';
                 line = str_format(arena, "char %c", (char)event.codepoint);
+                if (event.codepoint == '!') {
+                    input_discard(reader);
+                    written = terminal_write(terminal, reader_is_clear(reader) ? S("cleared\r\n") : S("kept\r\n"), nullptr);
+                    continue;
+                }
             } else if (event.key == KEY_UP || event.key == KEY_DOWN || event.key == KEY_ESCAPE) {
                 line = event.key == KEY_UP ? S("up") : event.key == KEY_DOWN ? S("down") : S("escape");
             } else if (event.key == KEY_PASTE) {
@@ -254,6 +301,13 @@ static void input_read_waits_for_escapes_and_splits_long_pastes(Test *test)
     test_check(test, pty_write(&pty, S("\x1b"), 1000, &err) == ERR_OK, "press escape");
     test_check(test, read_until(&pty, &output, S("escape\r\n")), "a lone escape after the wait");
 
+    test_check(test, pty_write(&pty, S("\x1b\x1b"), 1000, &err) == ERR_OK, "press escape twice");
+    test_check(test, read_until(&pty, &output, S("escape\r\nescape\r\nescape\r\n")), "both, not alt-escape");
+    test_check(test, pty_write(&pty, S("s!secret\r"), 1000, &err) == ERR_OK, "type behind a !");
+    test_check(test, read_until(&pty, &output, S("char s\r\ncleared\r\n")), "discarding clears the buffer");
+    test_check(test, pty_write(&pty, S("b"), 1000, &err) == ERR_OK, "type on");
+    test_check(test, read_until(&pty, &output, S("cleared\r\nchar b\r\n")), "and what was typed behind it never comes");
+
     String text = str_repeat(a, S("x"), INPUT_READER_BYTES + 1000);
     String paste = str_concat(a, str_concat(a, S("\x1b[200~"), text), S("\x1b[201~"));
     test_check(test, pty_write(&pty, paste, 5000, &err) == ERR_OK, "paste more than the reader holds");
@@ -298,6 +352,12 @@ static bool aborts_on_a_pseudo_terminal(Test *test, const char *abort_case)
 static void terminal_closes_on_a_pseudo_terminal(Test *test)
 {
     test_check(test, aborts_on_a_pseudo_terminal(test, "terminal_round_trip"), "terminal_close returns");
+}
+
+static void terminal_is_lent_to_a_program(Test *test)
+{
+    test_check(test, aborts_on_a_pseudo_terminal(test, "terminal_lend_round_trip"),
+               "line mode while it is lent, raw mode and a redraw after");
 }
 
 static void terminal_reports_its_size_in_pixels(Test *test)
@@ -355,6 +415,7 @@ const TestCase PTY_TESTS[] = {
     { "pty_reports_what_cannot_start", pty_reports_what_cannot_start },
     { "terminal_closes_on_a_pseudo_terminal", terminal_closes_on_a_pseudo_terminal },
     { "terminal_reports_its_size_in_pixels", terminal_reports_its_size_in_pixels },
+    { "terminal_is_lent_to_a_program", terminal_is_lent_to_a_program },
     { "input_read_waits_for_escapes_and_splits_long_pastes", input_read_waits_for_escapes_and_splits_long_pastes },
     { "pty_sends_reload_and_quit", pty_sends_reload_and_quit },
     { nullptr, nullptr },
