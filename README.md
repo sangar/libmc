@@ -193,6 +193,7 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/term/layout.h` | Boxes with borders, padding, margins and alignment, and blocks joined side by side or above each other, as Lip Gloss does |
 | | `mc/term/spinner.h`, `spring.h`, `ease.h`, `progress.h` | Spinners from cli-spinners, damped springs as in Harmonica, easing and waves, progress bars in eighths of a column |
 | | `mc/term/input.h` | Keys, mouse and bracketed paste decoded from a terminal's bytes, with key releases from terminals that speak the kitty keyboard protocol, and a reader that waits for the rest of an escape sequence and hands on long pastes in parts |
+| | `mc/term/reply.h` | The terminal's answers to what a program asks it: its background colour and whether it does synchronized output, put together when they arrive in parts |
 | | `mc/term/list.h` | A list to pick from, scrolled to keep the cursor in view |
 | | `mc/term/image.h` | Pictures on terminals that speak the kitty graphics protocol: pixels sent compressed and shown scaled to cells, replaced in place for animation, and deleted |
 | | `mc/term/history.h` | The newest samples of a series, for graphs and sparklines |
