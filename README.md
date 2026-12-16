@@ -195,7 +195,7 @@ Headers live in `include/mc/<area>/` and their sources in `src/<area>/`.
 | | `mc/term/input.h` | Keys, mouse and bracketed paste decoded from a terminal's bytes, with key releases from terminals that speak the kitty keyboard protocol, and a reader that waits for the rest of an escape sequence and hands on long pastes in parts |
 | | `mc/term/reply.h` | The terminal's answers to what a program asks it: its background colour and whether it does synchronized output, put together when they arrive in parts |
 | | `mc/term/list.h` | A list to pick from, scrolled to keep the cursor in view |
-| | `mc/term/image.h` | Pictures on terminals that speak the kitty graphics protocol: pixels sent compressed and shown scaled to cells, replaced in place for animation, and deleted |
+| | `mc/term/image.h` | Pictures on terminals that speak the kitty graphics protocol: pixels sent compressed and shown scaled to cells, replaced in place for animation, PNG files sent once and shown whole or in part, and deleted; image files in iTerm2 |
 | | `mc/term/history.h` | The newest samples of a series, for graphs and sparklines |
 | | `mc/term/logbuf.h` | A program's terminal output as lines: colours kept, carriage returns rewriting the line, other control dropped |
 

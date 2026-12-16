@@ -60,7 +60,29 @@ static void image_delete_frees_the_picture(Test *test)
     test_check_str(test, image_delete(test->arena, 7), S("\x1b_Ga=d,d=I,i=7,q=2\x1b\\"), "by id, freeing its pixels");
 }
 
+static void image_sends_a_png_once_and_places_parts_of_it(Test *test)
+{
+    Arena *a = test->arena;
+    String png = noise(a, 4000);
+    String sent = image_send_png(a, 7, png);
+    test_check(test, str_starts_with(sent, S("\x1b_Ga=t,f=100,i=7,q=2,m=1;")) && str_contains(sent, S("\x1b\\\x1b_Gm=0;")),
+               "a file of more than one chunk, not shown");
+    ImagePlacement placement = { .id = 7, .placement = 1, .columns = 30, .rows = 4 };
+    test_check_str(test, image_place(a, placement, 96, 48), S("\x1b_Ga=p,i=7,p=1,c=30,r=4,y=96,h=48,C=1,q=2\x1b\\"),
+                   "48 rows of its pixels in 4 rows of cells");
+    test_check_str(test, image_hide(a, 7), S("\x1b_Ga=d,d=i,i=7,q=2\x1b\\"), "hiding keeps its pixels");
+}
+
+static void image_shows_a_file_in_iterm2(Test *test)
+{
+    test_check_str(test, image_show_iterm2(test->arena, S("GIF89a"), 10, 5),
+                   S("\x1b]1337;File=inline=1;size=6;width=10;height=5;preserveAspectRatio=1:R0lGODlh\a"),
+                   "its size in bytes and cells, and its content");
+}
+
 const TestCase TERM_IMAGE_TESTS[] = {
+    { "image_sends_a_png_once_and_places_parts_of_it", image_sends_a_png_once_and_places_parts_of_it },
+    { "image_shows_a_file_in_iterm2", image_shows_a_file_in_iterm2 },
     { "image_sends_compressed_pixels_in_chunks", image_sends_compressed_pixels_in_chunks },
     { "image_delete_frees_the_picture", image_delete_frees_the_picture },
     { nullptr, nullptr },
