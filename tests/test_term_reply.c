@@ -33,6 +33,18 @@ static void reply_reads_synchronized_output(Test *test)
     test_check(test, !read_part(&reader, "\x1b[?2004;1$y", &reply), "another mode's report is no reply");
 }
 
+static void reply_reads_graphics(Test *test)
+{
+    ReplyReader reader = { 0 };
+    Reply reply = { 0 };
+    test_check(test, read_part(&reader, "\x1b_Gi=31;OK\x1b\\", &reply) && reply.kind == REPLY_GRAPHICS && reply.graphics,
+               "the terminal shows pictures");
+    test_check(test, read_part(&reader, "\x1b_Gi=31;EINVAL:unknown format\x1b\\", &reply) && reply.kind == REPLY_GRAPHICS &&
+                         !reply.graphics,
+               "an error says it does not show these");
+    test_check(test, !read_part(&reader, "\x1b_Gi=7;OK\x1b\\", &reply), "an answer about another picture is no reply");
+}
+
 static void reply_joins_its_parts(Test *test)
 {
     ReplyReader reader = { 0 };
@@ -47,11 +59,16 @@ static void reply_joins_its_parts(Test *test)
                          !reply_read(&reader, (Event) { .key = KEY_UNKNOWN, .raw = S("rgb:0/0/0\a") }, &reply),
                "a string too long for a reply is skipped");
     test_check(test, read_part(&reader, "\x1b]11;rgb:0/0/0\a", &reply), "and the next reply is read");
+    test_check(test, !read_part(&reader, "\x1b_Gi=3", &reply) &&
+                         reply_read(&reader, (Event) { .key = KEY_UNKNOWN, .raw = S("1;OK\x1b\\") }, &reply) &&
+                         reply.graphics,
+               "a picture answer comes in parts too");
 }
 
 const TestCase TERM_REPLY_TESTS[] = {
     { "reply_reads_the_background", reply_reads_the_background },
     { "reply_reads_synchronized_output", reply_reads_synchronized_output },
+    { "reply_reads_graphics", reply_reads_graphics },
     { "reply_joins_its_parts", reply_joins_its_parts },
     { nullptr, nullptr },
 };

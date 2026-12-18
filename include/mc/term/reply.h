@@ -9,16 +9,20 @@
 
 // REPLY_ASK_BACKGROUND asks for the background colour. REPLY_ASK_SYNC asks
 // whether the terminal holds what it is sent from ANSI_SYNC_BEGIN until
-// ANSI_SYNC_END.
+// ANSI_SYNC_END. REPLY_ASK_GRAPHICS asks whether it shows pictures sent as
+// image_show_rgb sends them, in kitty's graphics protocol, by asking it to
+// check a picture of one pixel without keeping it.
 #define REPLY_ASK_BACKGROUND "\x1b]11;?\x1b\\"
 #define REPLY_ASK_SYNC "\x1b[?2026$p"
+#define REPLY_ASK_GRAPHICS "\x1b_Gi=31,s=1,v=1,a=q,t=d,f=24;AAAA\x1b\\"
 
-typedef enum ReplyKind { REPLY_BACKGROUND, REPLY_SYNC } ReplyKind;
+typedef enum ReplyKind { REPLY_BACKGROUND, REPLY_SYNC, REPLY_GRAPHICS } ReplyKind;
 
 typedef struct Reply {
     ReplyKind kind;
     Rgb background; // for REPLY_BACKGROUND
     bool sync;      // for REPLY_SYNC, whether the terminal does it
+    bool graphics;  // for REPLY_GRAPHICS, whether the terminal shows pictures
 } Reply;
 
 enum { REPLY_READER_BYTES = 128 };
