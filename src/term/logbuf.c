@@ -2,7 +2,13 @@
 
 #include <string.h>
 
-enum { LINE_LIMIT = 4096, SEQUENCE_LIMIT = 64, ESC = 0x1b, BEL = 0x07 };
+enum {
+    LINE_LIMIT = 4096,
+    SEQUENCE_LIMIT = 64,
+    OSC_LIMIT = 2048 + SEQUENCE_LIMIT, // a hyperlink's uri, as long as terminals take, and its parameters
+    ESC = 0x1b,
+    BEL = 0x07,
+};
 
 typedef enum {
     PARSE_TEXT,
@@ -28,6 +34,8 @@ struct LogBuffer {
     ParseState state;
     char sequence[SEQUENCE_LIMIT];
     size_t sequence_len;
+    char osc[OSC_LIMIT];
+    size_t osc_len;
 };
 
 LogBuffer *logbuf_create(size_t max_lines, size_t max_bytes)
@@ -125,6 +133,17 @@ static void end_sequence(LogBuffer *log, char final)
     }
 }
 
+// end_osc keeps a hyperlink, OSC 8, ending it with ST however it ended, and drops
+// any other OSC and one too long to keep.
+static void end_osc(LogBuffer *log)
+{
+    log->state = PARSE_TEXT;
+    if (log->osc_len + 2 <= OSC_LIMIT && str_starts_with((String) { log->osc, log->osc_len }, S("\x1b]8;"))) {
+        memcpy(log->osc + log->osc_len, "\x1b\\", 2);
+        append(log, (String) { log->osc, log->osc_len + 2 });
+    }
+}
+
 static void take_text_byte(LogBuffer *log, char c)
 {
     if (log->carriage_return) {
@@ -162,6 +181,8 @@ static void take_byte(LogBuffer *log, char c)
             log->sequence_len = 2;
         } else if (c == ']') {
             log->state = PARSE_OSC;
+            memcpy(log->osc, "\x1b]", 2);
+            log->osc_len = 2;
         } else if (c == '(' || c == ')' || c == '*' || c == '+' || c == '#') {
             log->state = PARSE_SKIP_ONE;
         } else {
@@ -178,10 +199,23 @@ static void take_byte(LogBuffer *log, char c)
         }
         return;
     case PARSE_OSC:
-        log->state = byte == BEL ? PARSE_TEXT : byte == ESC ? PARSE_OSC_ESCAPE : PARSE_OSC;
+        if (byte == BEL) {
+            end_osc(log);
+        } else if (byte == ESC) {
+            log->state = PARSE_OSC_ESCAPE;
+        } else {
+            if (log->osc_len < OSC_LIMIT) {
+                log->osc[log->osc_len] = c;
+            }
+            log->osc_len++;
+        }
         return;
     case PARSE_OSC_ESCAPE:
-        log->state = c == '\\' ? PARSE_TEXT : PARSE_OSC;
+        if (c == '\\') {
+            end_osc(log);
+        } else {
+            log->state = PARSE_OSC;
+        }
         return;
     case PARSE_SKIP_ONE:
         log->state = PARSE_TEXT;
