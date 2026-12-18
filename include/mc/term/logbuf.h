@@ -3,8 +3,9 @@
 #include "mc/text/str.h"
 
 // LogBuffer turns what a program writes to its terminal into lines. Colour
-// and style sequences (SGR) stay in the lines; carriage returns overwrite the
-// line, as progress bars expect; every other control sequence is dropped.
+// and style sequences (SGR) and hyperlinks (OSC 8, ended by ESC \) stay in
+// the lines; carriage returns overwrite the line, as progress bars expect;
+// every other control sequence is dropped.
 //
 // Lines are numbered from 0 in order of arrival and keep their numbers. The
 // oldest go once there are more than max_lines, or once their bytes exceed

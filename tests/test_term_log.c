@@ -29,6 +29,25 @@ static void logbuf_keeps_colour_and_drops_other_control(Test *test)
     logbuf_destroy(log);
 }
 
+static void logbuf_keeps_hyperlinks(Test *test)
+{
+    LogBuffer *log = logbuf_create(100, 1 << 20);
+    logbuf_write(log, S("see \x1b]8;id=1;https://exa"));
+    logbuf_write(log, S("mple.com/\x07here\x1b]8;;\x1b"));
+    logbuf_write(log, S("\\ now\n"));
+    test_check_str(test, logbuf_line(log, 0), S("see \x1b]8;id=1;https://example.com/\x1b\\here\x1b]8;;\x1b\\ now"),
+                   "OSC 8 stays, ended by ST, even when split between writes");
+    StringBuilder line = str_builder_create(test->arena, 4096);
+    str_builder_append(&line, S("\x1b]8;;https://example.com/"));
+    for (int i = 0; i < 3000; i++) {
+        str_builder_append_char(&line, 'a');
+    }
+    str_builder_append(&line, S("\x1b\\text\n"));
+    logbuf_write(log, str_builder_finish(&line));
+    test_check_str(test, logbuf_line(log, 1), S("text"), "a link too long to keep goes, and its text stays");
+    logbuf_destroy(log);
+}
+
 static void logbuf_forgets_the_oldest_lines(Test *test)
 {
     LogBuffer *log = logbuf_create(3, 1 << 20);
@@ -50,6 +69,7 @@ static void logbuf_forgets_the_oldest_lines(Test *test)
 const TestCase TERM_LOG_TESTS[] = {
     { "logbuf_splits_terminal_output_into_lines", logbuf_splits_terminal_output_into_lines },
     { "logbuf_keeps_colour_and_drops_other_control", logbuf_keeps_colour_and_drops_other_control },
+    { "logbuf_keeps_hyperlinks", logbuf_keeps_hyperlinks },
     { "logbuf_forgets_the_oldest_lines", logbuf_forgets_the_oldest_lines },
     { nullptr, nullptr },
 };
