@@ -8,11 +8,12 @@
 //     ./nob tsan            library under ThreadSanitizer -> out/tsan/libmc.a
 //     ./nob test            build and run the tests (debug)
 //     ./nob check           modern-c contract check, then the tests, then again under ThreadSanitizer
+//     ./nob graph           print the module include graph as Graphviz DOT, cycles in red
 //     ./nob cross           compile and archive for every target with zig cc
 //     ./nob clean           remove out/
 //     ./nob hash <dir>      print the deps.lock hash of a directory
 //
-// Every mode but clean and hash first fetches the dependencies in deps.lock.
+// Every mode but clean, hash and graph first fetches the dependencies in deps.lock.
 // Host builds compile with $CC, or cc when it is unset.
 
 #include <dirent.h>
@@ -209,13 +210,8 @@ static void command_push_many(Command *command, const char *const *items, size_t
     }
 }
 
-static int command_run(const Command *command)
+static int command_exec(const Command *command)
 {
-    for (size_t i = 0; i < command->count; i++) {
-        printf("%s%s", i == 0 ? "" : " ", command->items[i]);
-    }
-    printf("\n");
-    fflush(stdout);
     pid_t pid;
     int status = posix_spawnp(&pid, command->items[0], NULL, NULL, (char *const *)command->items, environ);
     if (status != 0) {
@@ -227,6 +223,16 @@ static int command_run(const Command *command)
         return 1;
     }
     return WIFEXITED(wait_status) ? WEXITSTATUS(wait_status) : 1;
+}
+
+static int command_run(const Command *command)
+{
+    for (size_t i = 0; i < command->count; i++) {
+        printf("%s%s", i == 0 ? "" : " ", command->items[i]);
+    }
+    printf("\n");
+    fflush(stdout);
+    return command_exec(command);
 }
 
 static void run_or_die(const Command *command)
@@ -1092,7 +1098,9 @@ static void rebuild_self_if_needed(char **argv)
     exit(1);
 }
 
-static int run_check(void)
+// run_checker runs the modern-c checker's verb on the repository. A graph is
+// data on stdout, so its command line is not printed there.
+static int run_checker(const char *verb, bool print_command)
 {
     const char *home = getenv("HOME");
     char checker[PATH_MAX_LEN];
@@ -1100,9 +1108,9 @@ static int run_check(void)
     Command command = { 0 };
     command_push(&command, "ruby");
     command_push(&command, checker);
-    command_push(&command, "check");
+    command_push(&command, verb);
     command_push(&command, ".");
-    return command_run(&command);
+    return print_command ? command_run(&command) : command_exec(&command);
 }
 
 int main(int argc, char **argv)
@@ -1122,6 +1130,9 @@ int main(int argc, char **argv)
         tree_hash(argv[2], hash);
         printf("%s\n", hash);
         return 0;
+    }
+    if (strcmp(mode, "graph") == 0) {
+        return run_checker("graph", false);
     }
 
     fetch_dependencies();
@@ -1147,13 +1158,13 @@ int main(int argc, char **argv)
         return build_and_run_tests(&build);
     }
     if (strcmp(mode, "check") == 0) {
-        int status = run_check();
+        int status = run_checker("check", true);
         status = status != 0 ? status : build_and_run_tests(&build);
         Build threads;
         configure(&threads, FLAVOR_TSAN, NULL);
         return status != 0 ? status : build_and_run_tests(&threads);
     }
 
-    fprintf(stderr, "build: unknown mode '%s'\nmodes: build, release, fuzz, tsan, test, check, cross, clean, hash <dir>\n", mode);
+    fprintf(stderr, "build: unknown mode '%s'\nmodes: build, release, fuzz, tsan, test, check, graph, cross, clean, hash <dir>\n", mode);
     return 2;
 }

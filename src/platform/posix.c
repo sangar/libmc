@@ -4,7 +4,7 @@
 
 #include "mc/platform/platform.h"
 
-#include "mc/concurrency/cancel.h"
+#include "mc/platform/cancel.h"
 #include "mc/text/path.h"
 #include "posix_shared.h"
 

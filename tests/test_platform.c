@@ -1,6 +1,6 @@
 #include "test.h"
 
-#include "mc/concurrency/cancel.h"
+#include "mc/platform/cancel.h"
 #include "mc/text/path.h"
 #include "mc/platform/frame.h"
 #include "mc/platform/platform.h"

@@ -3,7 +3,7 @@
 #include "mc/container/strmap.h"
 #include "mc/core/arena.h"
 #include "mc/platform/platform.h"
-#include "watch_backend.h"
+#include "watch.h"
 
 #include <assert.h>
 

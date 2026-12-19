@@ -2,8 +2,12 @@
 
 #include "mc/text/str.h"
 
+// roots_system_file is the system's bundle of trusted roots, such as
+// /etc/ssl/certs/ca-certificates.crt on Debian; empty when none is found.
+String roots_system_file(void);
+
 // roots_file is the bundle of trusted roots a client uses: ca_file when given,
-// else the system's, http_default_ca_file; empty means Mozilla's roots built
+// else the system's, roots_system_file; empty means Mozilla's roots built
 // into libmc, for systems that have none.
 String roots_file(String ca_file);
 

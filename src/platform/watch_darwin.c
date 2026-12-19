@@ -3,13 +3,15 @@
 #include <dispatch/dispatch.h>
 #include <errno.h>
 #include <limits.h>
+#include <pthread.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
-#include "mc/concurrency/queue.h"
 #include "mc/core/arena.h"
+#include "mc/core/base.h"
 #include "mc/text/path.h"
-#include "watch_backend.h"
+#include "watch.h"
 
 // FSEvents watches whole trees and calls back on a dispatch queue with
 // resolved paths. The callback hands each call's events over in a Batch;
@@ -108,6 +110,7 @@ typedef struct Root {
 typedef struct Batch {
     Arena *arena; // the batch itself and its events
     WatchEventList events;
+    struct Batch *next;
 } Batch;
 
 struct WatchBackend {
@@ -117,7 +120,11 @@ struct WatchBackend {
     void *context;
     FSEventStreamRef stream;
     dispatch_queue_t queue;
-    Queue *batches;
+    // The callback appends batches under mutex; watch_backend_wait takes them all.
+    pthread_mutex_t mutex;
+    pthread_cond_t arrived;
+    Batch *first;
+    Batch *last;
 };
 
 // needs_rescan says what is below the path may have changed without events of its own.
@@ -144,9 +151,15 @@ static void on_events(ConstFSEventStreamRef stream, void *info, size_t count, vo
         events->items = arena_grow(arena, events->items, &events->capacity, events->count, sizeof *events->items);
         events->items[events->count++] = (WatchEvent){ str_copy(arena, S(list[i])), needs_rescan(flags[i]) };
     }
-    if (!queue_push(backend->batches, batch)) {
-        arena_destroy(arena);
+    pthread_mutex_lock(&backend->mutex);
+    if (backend->last == nullptr) {
+        backend->first = batch;
+    } else {
+        backend->last->next = batch;
     }
+    backend->last = batch;
+    pthread_cond_signal(&backend->arrived);
+    pthread_mutex_unlock(&backend->mutex);
 }
 
 [[nodiscard]] static Error add_root(Arena *arena, String path, Root *root, Err *err)
@@ -160,14 +173,17 @@ static void on_events(ConstFSEventStreamRef stream, void *info, size_t count, vo
     return ERR_OK;
 }
 
+// release_batches runs once no callback can come: the stream never started,
+// or it stopped and the dispatch queue has run dry.
 static void release_batches(WatchBackend *backend)
 {
-    queue_close(backend->batches);
-    void *batch;
-    while ((batch = queue_pop(backend->batches)) != nullptr) {
-        arena_destroy(((Batch *)batch)->arena);
+    for (Batch *batch = backend->first; batch != nullptr;) {
+        Batch *next = batch->next;
+        arena_destroy(batch->arena);
+        batch = next;
     }
-    queue_destroy(backend->batches);
+    pthread_cond_destroy(&backend->arrived);
+    pthread_mutex_destroy(&backend->mutex);
 }
 
 Error watch_backend_open(Arena *arena, StringList roots, WatchSkip skip, void *context, WatchBackend **backend,
@@ -184,7 +200,8 @@ Error watch_backend_open(Arena *arena, StringList roots, WatchSkip skip, void *c
             return e;
         }
     }
-    created->batches = queue_create();
+    pthread_mutex_init(&created->mutex, nullptr);
+    pthread_cond_init(&created->arrived, nullptr);
 
     CFMutableArrayRef paths = CFArrayCreateMutable(nullptr, (CFIndex)roots.count, &kCFTypeArrayCallBacks);
     for (size_t i = 0; i < roots.count; i++) {
@@ -284,14 +301,38 @@ static void take(const WatchBackend *backend, Arena *arena, Batch *batch, WatchE
     arena_destroy(batch->arena);
 }
 
+static int64_t monotonic_ns(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (int64_t)now.tv_sec * NS_PER_SECOND + now.tv_nsec;
+}
+
+// take_all detaches every batch that has arrived, waiting up to timeout_ms,
+// 0 not at all, for the first.
+static Batch *take_all(WatchBackend *backend, int timeout_ms)
+{
+    int64_t deadline = monotonic_ns() + (int64_t)timeout_ms * NS_PER_MILLISECOND;
+    pthread_mutex_lock(&backend->mutex);
+    int64_t left = deadline - monotonic_ns();
+    while (backend->first == nullptr && left > 0) {
+        struct timespec wait = { .tv_sec = (time_t)(left / NS_PER_SECOND), .tv_nsec = (long)(left % NS_PER_SECOND) };
+        pthread_cond_timedwait_relative_np(&backend->arrived, &backend->mutex, &wait);
+        left = deadline - monotonic_ns();
+    }
+    Batch *batches = backend->first;
+    backend->first = nullptr;
+    backend->last = nullptr;
+    pthread_mutex_unlock(&backend->mutex);
+    return batches;
+}
+
 Error watch_backend_wait(WatchBackend *backend, Arena *arena, int timeout_ms, WatchEventList *events, Err *err)
 {
-    void *batch;
-    if (queue_pop_timeout(backend->batches, timeout_ms, &batch)) {
+    for (Batch *batch = take_all(backend, timeout_ms); batch != nullptr;) {
+        Batch *next = batch->next;
         take(backend, arena, batch, events);
-        while (queue_pop_timeout(backend->batches, 0, &batch)) {
-            take(backend, arena, batch, events);
-        }
+        batch = next;
     }
     return ERR_OK;
 }
