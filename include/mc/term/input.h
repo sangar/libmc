@@ -80,9 +80,9 @@ bool input_decode(String bytes, bool complete, Event *event, size_t *used);
 // A terminal string, such as a reply to an OSC query, is one KEY_UNKNOWN
 // event. Those are OSC, DCS, SOS, PM and APC, ended by BEL or ESC \. One
 // longer than what is read at once arrives in parts like a paste, so its
-// bytes are never taken for keys. Only one that opens with a digit, as
-// replies do, is waited for or continued; ESC P followed by a letter stays
-// alt-P and that letter.
+// bytes are never taken for keys. Only one that opens as a reply does, with
+// a digit or, for kitty's graphics answer, ESC _ G, is waited for or
+// continued; ESC P followed by a letter stays alt-P and that letter.
 
 // input_string_continues reports whether a terminal string was cut short.
 bool input_string_continues(Event event);

@@ -228,15 +228,23 @@ static bool is_digit(char c)
     return c >= '0' && c <= '9';
 }
 
+// opens_reply is whether a terminal string opening with bytes looks like a
+// reply: an OSC or DCS one opens with a digit, and kitty's graphics answer,
+// an APC, with G.
+static bool opens_reply(String bytes)
+{
+    return is_digit(bytes.data[2]) || (bytes.data[1] == '_' && bytes.data[2] == 'G');
+}
+
 // decode_string decodes a terminal string, or returns false with *is_string
 // cleared when bytes are an alt key instead. Only an unended string that
-// opens with a digit, as replies do, waits or continues, so alt-P followed
-// by a key is never taken for one.
+// opens as a reply does waits or continues, so alt-P followed by a key is
+// never taken for one.
 static bool decode_string(String bytes, bool complete, Event *event, size_t *used, bool *is_string)
 {
     bool ended = false;
     size_t rest = input_string_rest(str_slice(bytes, 2, bytes.len), &ended);
-    *is_string = ended || (bytes.len > 2 ? is_digit(bytes.data[2]) : !complete);
+    *is_string = ended || (bytes.len > 2 ? opens_reply(bytes) : !complete);
     if (!*is_string || (!ended && !complete)) {
         return false;
     }

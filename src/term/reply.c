@@ -56,6 +56,12 @@ static bool parse_reply(String text, Reply *reply)
                           .sync = str_equal(text, S("\x1b[?2026;1$y")) || str_equal(text, S("\x1b[?2026;2$y")) };
         return str_ends_with(text, S("$y"));
     }
+    // kitty answers its graphics question with OK, or an error code and message.
+    if (str_starts_with(text, S("\x1b_Gi=31;")) && string_ended(text)) {
+        String message = str_trim_suffix(str_trim_suffix(str_slice(text, 8, text.len), S("\a")), S("\x1b\\"));
+        *reply = (Reply){ .kind = REPLY_GRAPHICS, .graphics = str_equal(message, S("OK")) };
+        return true;
+    }
     if (str_starts_with(text, S("\x1b]11;")) && string_ended(text)) {
         String color = str_trim_suffix(str_trim_suffix(str_slice(text, 5, text.len), S("\a")), S("\x1b\\"));
         *reply = (Reply){ .kind = REPLY_BACKGROUND };
