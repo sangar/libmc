@@ -43,6 +43,7 @@ Then:
 | `./nob test` | Builds and runs the tests under the sanitizers |
 | `./nob check` | Runs the `modern-c` contract checker, then the tests, then the tests again under ThreadSanitizer (see below) |
 | `./nob graph` | Prints the module include graph as Graphviz DOT, cycles in red: `./nob graph \| dot -Tsvg -o out/modules.svg` |
+| `./nob profile` | Times a full build, a rebuild of libmc's own code and a build with nothing to do, in debug with clang's `-ftime-trace`, and prints each step's time, the slowest units and the costliest headers. The report is `out/profile/report.json`; `out/profile/build-profile` prints it again |
 | `./nob tsan` | Library under ThreadSanitizer, for a consumer's threaded tests: `out/tsan/libmc.a` |
 | `./nob fuzz` | Library instrumented for libFuzzer with AddressSanitizer and UBSan, for a consumer's fuzzer; `$CC` must be a clang that has libFuzzer: `out/fuzz/libmc.a` |
 | `./nob cross` | Release library for every platform: `out/<platform>/release/libmc.a` |

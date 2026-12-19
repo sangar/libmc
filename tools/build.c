@@ -9,6 +9,8 @@
 //     ./nob test            build and run the tests (debug)
 //     ./nob check           modern-c contract check, then the tests, then again under ThreadSanitizer
 //     ./nob graph           print the module include graph as Graphviz DOT, cycles in red
+//     ./nob profile         time a full, an own-code and a no-change debug build with clang's -ftime-trace,
+//                           and print where the time goes  -> out/profile/report.json
 //     ./nob cross           compile and archive for every target with zig cc
 //     ./nob clean           remove out/
 //     ./nob hash <dir>      print the deps.lock hash of a directory
@@ -25,6 +27,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/utsname.h>
 #include <sys/wait.h>
 #include <time.h>
 #include <unistd.h>
@@ -64,8 +67,9 @@ static const char *const WARNING_FLAGS[] = {
     "-Wstrict-prototypes", "-Wimplicit-fallthrough", "-Wno-unused-parameter",
 };
 // Flavor is how the library is compiled, each into out/<name>/.
-typedef enum { FLAVOR_DEBUG, FLAVOR_RELEASE, FLAVOR_FUZZ, FLAVOR_TSAN } Flavor;
-static const char *const FLAVOR_NAMES[] = { "debug", "release", "fuzz", "tsan" };
+// FLAVOR_PROFILE is the debug build with clang's -ftime-trace, which writes a trace beside each object.
+typedef enum { FLAVOR_DEBUG, FLAVOR_RELEASE, FLAVOR_FUZZ, FLAVOR_TSAN, FLAVOR_PROFILE } Flavor;
+static const char *const FLAVOR_NAMES[] = { "debug", "release", "fuzz", "tsan", "profile" };
 static const char *const DEBUG_FLAGS[] = { "-g", "-O0", "-fsanitize=address,undefined", "-fno-omit-frame-pointer" };
 static const char *const RELEASE_FLAGS[] = { "-O2" };
 static const char *const FUZZ_FLAGS[] = { "-g", "-O1", "-fsanitize=fuzzer-no-link,address,undefined",
@@ -306,6 +310,83 @@ static time_t newest_header_mtime(void)
     return newest;
 }
 
+// PROFILE_REPORT_VERSION changes when out/profile/report.json changes in a way tools/build-profile.c must know.
+enum { MAX_STEPS = 8, PROFILED_BUILDS = 3, PROFILE_REPORT_VERSION = 1 };
+
+typedef struct {
+    const char *name;
+    double seconds;
+    // units is how many translation units the step compiled.
+    size_t units;
+} Step;
+
+typedef struct {
+    const char *name;
+    Step steps[MAX_STEPS];
+    size_t step_count;
+} TimedBuild;
+
+// Profile is what ./nob profile measures: the steps of each build, and every unit compiled with the
+// -ftime-trace clang wrote beside its object, which a later build of the same unit overwrites.
+typedef struct {
+    TimedBuild builds[PROFILED_BUILDS];
+    size_t build_count;
+    double step_started;
+    char sources[MAX_FILES][PATH_MAX_LEN];
+    char traces[MAX_FILES][PATH_MAX_LEN];
+    size_t unit_count;
+} Profile;
+
+static double now_seconds(void)
+{
+    struct timespec now;
+    clock_gettime(CLOCK_MONOTONIC, &now);
+    return (double)now.tv_sec + (double)now.tv_nsec / 1e9;
+}
+
+static void profile_begin(Profile *profile, const char *name)
+{
+    profile->builds[profile->build_count++] = (TimedBuild){ .name = name };
+    profile->step_started = now_seconds();
+}
+
+// profile_step ends the step that began when the previous one ended, or when the build began. A NULL
+// profile records nothing, so the build calls it whether or not it is profiled.
+static void profile_step(Profile *profile, const char *name, size_t units)
+{
+    if (profile == NULL) {
+        return;
+    }
+    TimedBuild *build = &profile->builds[profile->build_count - 1];
+    if (build->step_count == MAX_STEPS) {
+        fprintf(stderr, "build: too many steps to profile\n");
+        exit(2);
+    }
+    double now = now_seconds();
+    build->steps[build->step_count++] = (Step){ name, now - profile->step_started, units };
+    profile->step_started = now;
+}
+
+static void profile_unit(Profile *profile, const char *source, const char *object)
+{
+    if (profile == NULL) {
+        return;
+    }
+    for (size_t i = 0; i < profile->unit_count; i++) {
+        if (strcmp(profile->sources[i], source) == 0) {
+            return;
+        }
+    }
+    if (profile->unit_count == MAX_FILES) {
+        fprintf(stderr, "build: too many units to profile\n");
+        exit(2);
+    }
+    snprintf(profile->sources[profile->unit_count], PATH_MAX_LEN, "%s", source);
+    // clang names the trace after the object, with .json for .o.
+    snprintf(profile->traces[profile->unit_count], PATH_MAX_LEN, "%.*s.json", (int)(strlen(object) - 2), object);
+    profile->unit_count++;
+}
+
 typedef struct {
     Flavor flavor;
     // dependency is the vendored library being compiled, NULL for libmc's own sources.
@@ -316,6 +397,8 @@ typedef struct {
     // system_config_flag is -I for the dependency's configuration for the target's system.
     char system_config_flag[PATH_MAX_LEN];
     time_t headers_mtime;
+    // profile is NULL unless ./nob profile is timing this build.
+    Profile *profile;
 } Build;
 
 // host_compiler is $CC when set, so one checkout can build with clang and gcc.
@@ -403,6 +486,9 @@ static void push_compile_command(Command *command, const Build *build)
     } else {
         command_push_many(command, DEBUG_FLAGS, sizeof DEBUG_FLAGS / sizeof *DEBUG_FLAGS);
     }
+    if (build->flavor == FLAVOR_PROFILE) {
+        command_push(command, "-ftime-trace");
+    }
 }
 
 static void command_text(const Command *command, char *out, size_t size)
@@ -412,6 +498,19 @@ static void command_text(const Command *command, char *out, size_t size)
     for (size_t i = 0; i < command->count && at < size; i++) {
         int n = snprintf(out + at, size - at, "%s%s", i == 0 ? "" : " ", command->items[i]);
         at += n > 0 ? (size_t)n : 0;
+    }
+}
+
+// command_output reads what command writes to stdout, cut to fit out; it is empty when the command cannot run.
+static void command_output(const Command *command, char *out, size_t size)
+{
+    char text[FINGERPRINT_LEN];
+    command_text(command, text, sizeof text);
+    out[0] = '\0';
+    FILE *pipe = popen(text, "r");
+    if (pipe != NULL) {
+        out[fread(out, 1, size - 1, pipe)] = '\0';
+        pclose(pipe);
     }
 }
 
@@ -811,14 +910,8 @@ static void fingerprint(const Build *build, char *out, size_t size)
         command_push(&command, "cc");
     }
     command_push(&command, "--version");
-    char version_command[FINGERPRINT_LEN];
-    command_text(&command, version_command, sizeof version_command);
-    char version[FINGERPRINT_LEN / 2] = "";
-    FILE *pipe = popen(version_command, "r");
-    if (pipe != NULL) {
-        version[fread(version, 1, sizeof version - 1, pipe)] = '\0';
-        pclose(pipe);
-    }
+    char version[FINGERPRINT_LEN / 2];
+    command_output(&command, version, sizeof version);
     size_t at = 0;
     append_line(out, size, &at, version);
     Build each = *build;
@@ -946,6 +1039,7 @@ static void compile(const Build *build, const char *source, const char *object, 
     command_push(command, queued_source);
     command_push(command, "-o");
     command_push(command, object);
+    profile_unit(build->profile, queued_source, object);
 }
 
 static void compile_directory(const Build *build, const char *directory, FileList *objects, Jobs *jobs)
@@ -978,6 +1072,7 @@ static void build_library(const Build *build, FileList *objects, char *library_o
 {
     mkdir_p(build->obj_dir);
     discard_stale_objects(build);
+    profile_step(build->profile, "Check fingerprint", 0);
     Jobs *jobs = jobs_create();
     for (size_t i = 0; i < sizeof AREAS / sizeof *AREAS; i++) {
         char directory[PATH_MAX_LEN];
@@ -995,8 +1090,10 @@ static void build_library(const Build *build, FileList *objects, char *library_o
             compile_directory(&dependencies[i], DEPENDENCIES[i].directories[d], objects, jobs);
         }
     }
+    size_t compiled = jobs->count;
     jobs_run(jobs);
     free(jobs);
+    profile_step(build->profile, "Compile", compiled);
     snprintf(library_out, PATH_MAX_LEN, "%s/libmc.a", build->out_dir);
     // The member list catches a removed source, which leaves every object older than the archive.
     static char members[MAX_FILES * PATH_MAX_LEN];
@@ -1024,33 +1121,60 @@ static void build_library(const Build *build, FileList *objects, char *library_o
     write_text(members_path, members);
 }
 
-// The tests are one translation unit, tests/main.c, which includes every test file. Compiling and
-// linking it on every run takes about a second, so nothing tracks what it depends on.
-static int build_and_run_tests(const Build *build)
+// push_link_libraries pushes library and what it needs from the system.
+static void push_link_libraries(Command *command, const char *library)
 {
-    FileList objects = { 0 };
-    char library[PATH_MAX_LEN];
-    build_library(build, &objects, library);
-    char binary[PATH_MAX_LEN];
-    snprintf(binary, sizeof binary, "%s/tests", build->out_dir);
-    Command command = { 0 };
-    push_compile_command(&command, build);
-    command_push(&command, "tests/main.c");
-    command_push(&command, library);
-    command_push(&command, "-lpthread");
-    command_push(&command, "-lm");
+    command_push(command, library);
+    command_push(command, "-lpthread");
+    command_push(command, "-lm");
 #ifdef __APPLE__
     // File watching uses CoreServices; curl asks SystemConfiguration for the proxies once, so that
     // NAT64 address synthesis works.
     static const char *const FRAMEWORKS[] = { "CoreServices", "SystemConfiguration", "CoreFoundation" };
     for (size_t i = 0; i < sizeof FRAMEWORKS / sizeof *FRAMEWORKS; i++) {
-        command_push(&command, "-framework");
-        command_push(&command, FRAMEWORKS[i]);
+        command_push(command, "-framework");
+        command_push(command, FRAMEWORKS[i]);
     }
 #endif
-    command_push(&command, "-o");
-    command_push(&command, binary);
-    run_or_die(&command);
+}
+
+// build_tests builds the library and the tests linked against it, into binary. The tests are one
+// translation unit, tests/main.c, which includes every test file. Compiling it on every run takes about
+// a second, so nothing tracks what it depends on.
+static void build_tests(const Build *build, char *binary)
+{
+    FileList objects = { 0 };
+    char library[PATH_MAX_LEN];
+    build_library(build, &objects, library);
+    // build_library ends by archiving what it compiled.
+    profile_step(build->profile, "Archive libmc.a", 0);
+    char object[PATH_MAX_LEN];
+    snprintf(object, sizeof object, "%s/tests.o", build->out_dir);
+    Command compile_tests = { 0 };
+    push_compile_command(&compile_tests, build);
+    command_push(&compile_tests, "-c");
+    command_push(&compile_tests, "tests/main.c");
+    command_push(&compile_tests, "-o");
+    command_push(&compile_tests, object);
+    run_or_die(&compile_tests);
+    profile_unit(build->profile, "tests/main.c", object);
+    profile_step(build->profile, "Compile tests", 1);
+
+    snprintf(binary, PATH_MAX_LEN, "%s/tests", build->out_dir);
+    Command link = { 0 };
+    push_compile_command(&link, build);
+    command_push(&link, object);
+    push_link_libraries(&link, library);
+    command_push(&link, "-o");
+    command_push(&link, binary);
+    run_or_die(&link);
+    profile_step(build->profile, "Link tests", 0);
+}
+
+static int build_and_run_tests(const Build *build)
+{
+    char binary[PATH_MAX_LEN];
+    build_tests(build, binary);
     Command run = { 0 };
     command_push(&run, binary);
     return command_run(&run);
@@ -1062,6 +1186,7 @@ static void configure(Build *build, Flavor flavor, const Target *target)
     build->dependency = NULL;
     build->target = target;
     build->headers_mtime = newest_header_mtime();
+    build->profile = NULL;
     snprintf(build->out_dir, sizeof build->out_dir, "out/%s%s%s", target != NULL ? target->name : "",
              target != NULL ? "/" : "", FLAVOR_NAMES[flavor]);
     snprintf(build->obj_dir, sizeof build->obj_dir, "%s/obj", build->out_dir);
@@ -1078,6 +1203,134 @@ static int run_cross(void)
         printf("built %s\n", library);
     }
     return 0;
+}
+
+static void json_write_string(FILE *file, const char *text)
+{
+    fputc('"', file);
+    for (const unsigned char *p = (const unsigned char *)text; *p != '\0'; p++) {
+        if (*p == '"' || *p == '\\') {
+            fprintf(file, "\\%c", *p);
+        } else if (*p < 0x20) {
+            fprintf(file, "\\u%04x", *p);
+        } else {
+            fputc(*p, file);
+        }
+    }
+    fputc('"', file);
+}
+
+// write_report writes what run_profile measured as the JSON tools/build-profile.c reads, with the command
+// that compiles libmc's own sources in build.
+static void write_report(const Profile *profile, const Build *build, const char *compiler, const char *path)
+{
+    FILE *file = fopen(path, "w");
+    if (file == NULL) {
+        fprintf(stderr, "build: cannot write %s\n", path);
+        exit(1);
+    }
+    struct utsname host = { 0 };
+    uname(&host);
+    Command command = { 0 };
+    push_compile_command(&command, build);
+    char command_line[FINGERPRINT_LEN];
+    command_text(&command, command_line, sizeof command_line);
+
+    fprintf(file, "{\n  \"version\": %d,\n  \"project\": \"libmc\",\n  \"compiler\": ", PROFILE_REPORT_VERSION);
+    json_write_string(file, compiler);
+    fprintf(file, ",\n  \"command\": ");
+    json_write_string(file, command_line);
+    fprintf(file, ",\n  \"os\": ");
+    json_write_string(file, host_os());
+    fprintf(file, ",\n  \"arch\": ");
+    json_write_string(file, host.machine);
+    fprintf(file, ",\n  \"cpus\": %ld,\n  \"jobs\": %d,\n  \"builds\": [", sysconf(_SC_NPROCESSORS_ONLN), MAX_JOBS);
+    for (size_t b = 0; b < profile->build_count; b++) {
+        const TimedBuild *timed = &profile->builds[b];
+        fprintf(file, "%s\n    {\"name\": ", b == 0 ? "" : ",");
+        json_write_string(file, timed->name);
+        fprintf(file, ", \"steps\": [");
+        for (size_t s = 0; s < timed->step_count; s++) {
+            const Step *step = &timed->steps[s];
+            fprintf(file, "%s\n      {\"name\": ", s == 0 ? "" : ",");
+            json_write_string(file, step->name);
+            fprintf(file, ", \"seconds\": %.3f, \"units\": %zu}", step->seconds, step->units);
+        }
+        fprintf(file, "\n    ]}");
+    }
+    fprintf(file, "\n  ],\n  \"units\": [");
+    for (size_t u = 0; u < profile->unit_count; u++) {
+        fprintf(file, "%s\n    {\"source\": ", u == 0 ? "" : ",");
+        json_write_string(file, profile->sources[u]);
+        fprintf(file, ", \"trace\": ");
+        json_write_string(file, profile->traces[u]);
+        fputc('}', file);
+    }
+    fprintf(file, "\n  ]\n}\n");
+    if (fclose(file) != 0) {
+        fprintf(stderr, "build: cannot write %s\n", path);
+        exit(1);
+    }
+}
+
+// run_profile times three debug builds into out/profile, compiled with clang's -ftime-trace: a full
+// build, a build of libmc's own code as if one of its headers had just changed, which is the build that
+// has to stay fast, and a build in which nothing changed. It writes out/profile/report.json and prints
+// what tools/build-profile.c makes of it.
+static int run_profile(void)
+{
+    Command version = { 0 };
+    command_push(&version, host_compiler());
+    command_push(&version, "--version");
+    char compiler[PATH_MAX_LEN];
+    command_output(&version, compiler, sizeof compiler);
+    compiler[strcspn(compiler, "\n")] = '\0';
+    if (strstr(compiler, "clang") == NULL) {
+        fprintf(stderr, "build: profile needs clang's -ftime-trace, and %s is \"%s\"; run CC=clang ./nob profile\n",
+                host_compiler(), compiler);
+        return 1;
+    }
+    static const struct {
+        const char *name;
+        bool own_code_changed;
+    } BUILDS[PROFILED_BUILDS] = { { "full", false }, { "own code", true }, { "no change", false } };
+    remove_tree("out/profile");
+    Profile *profile = calloc(1, sizeof *profile);
+    if (profile == NULL) {
+        fprintf(stderr, "build: out of memory\n");
+        exit(1);
+    }
+    Build build;
+    for (size_t i = 0; i < PROFILED_BUILDS; i++) {
+        profile_begin(profile, BUILDS[i].name);
+        fetch_dependencies();
+        profile_step(profile, "Check dependencies", 0);
+        configure(&build, FLAVOR_PROFILE, NULL);
+        build.profile = profile;
+        if (BUILDS[i].own_code_changed) {
+            build.headers_mtime = time(NULL);
+        }
+        char binary[PATH_MAX_LEN];
+        build_tests(&build, binary);
+    }
+    write_report(profile, &build, compiler, "out/profile/report.json");
+    free(profile);
+
+    // The tool links the library just built, so it compiles with the same flags, without the trace.
+    Build tool = build;
+    tool.flavor = FLAVOR_DEBUG;
+    tool.profile = NULL;
+    Command compile_tool = { 0 };
+    push_compile_command(&compile_tool, &tool);
+    command_push(&compile_tool, "tools/build-profile.c");
+    push_link_libraries(&compile_tool, "out/profile/libmc.a");
+    command_push(&compile_tool, "-o");
+    command_push(&compile_tool, "out/profile/build-profile");
+    run_or_die(&compile_tool);
+    Command run = { 0 };
+    command_push(&run, "out/profile/build-profile");
+    command_push(&run, "out/profile/report.json");
+    return command_run(&run);
 }
 
 static void rebuild_self_if_needed(char **argv)
@@ -1134,6 +1387,9 @@ int main(int argc, char **argv)
     if (strcmp(mode, "graph") == 0) {
         return run_checker("graph", false);
     }
+    if (strcmp(mode, "profile") == 0) {
+        return run_profile();
+    }
 
     fetch_dependencies();
     if (strcmp(mode, "cross") == 0) {
@@ -1165,6 +1421,6 @@ int main(int argc, char **argv)
         return status != 0 ? status : build_and_run_tests(&threads);
     }
 
-    fprintf(stderr, "build: unknown mode '%s'\nmodes: build, release, fuzz, tsan, test, check, graph, cross, clean, hash <dir>\n", mode);
+    fprintf(stderr, "build: unknown mode '%s'\nmodes: build, release, fuzz, tsan, test, check, graph, profile, cross, clean, hash <dir>\n", mode);
     return 2;
 }
