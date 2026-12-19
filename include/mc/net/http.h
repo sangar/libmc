@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mc/concurrency/cancel.h"
+#include "mc/platform/cancel.h"
 #include "mc/core/arena.h"
 #include "mc/core/error.h"
 #include "mc/text/str.h"

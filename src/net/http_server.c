@@ -10,7 +10,7 @@
 #include "http1.h"
 #include "http2.h"
 #include "http_compress.h"
-#include "tls_session.h"
+#include "tls.h"
 
 enum { RECEIVE_BUFFER_BYTES = 16384, PIPE_BYTES = 65536, MAX_READY = 64, MAX_SWEEP_MS = 1000, NS_PER_MS = 1000000 };
 

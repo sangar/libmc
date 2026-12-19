@@ -36,6 +36,11 @@ static HttpClientConfig with_defaults(HttpClientConfig config)
     return config;
 }
 
+String http_default_ca_file(void)
+{
+    return roots_system_file();
+}
+
 Error http_client_create(const HttpClientConfig *config, HttpClient **client, Err *err)
 {
     String ca_file = roots_file(config->ca_file);

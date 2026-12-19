@@ -2,8 +2,6 @@
 
 #include <math.h>
 
-#include "mc/term/style.h"
-
 static const uint8_t CUBE_LEVELS[6] = { 0, 95, 135, 175, 215, 255 };
 
 static const Rgb SYSTEM_COLORS[16] = {

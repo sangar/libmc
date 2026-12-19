@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#include "mc/net/http_server.h"
+#include "mc/net/http_server_types.h"
 
 // Http1 is one HTTP/1.1 connection without the socket: bytes from the client
 // go in, requests and the bytes to send come out. It parses with llhttp.
