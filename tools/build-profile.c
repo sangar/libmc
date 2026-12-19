@@ -1,7 +1,10 @@
-// build-profile prints where the time of a build goes, from the report ./nob profile writes: how long
-// each step of each build took and, from the -ftime-trace clang wrote for each unit, the compile time of
-// the project's own code and of its dependencies, the slowest units, and the headers that cost the own
-// code the most to parse.
+// build-profile prints where the time of a build goes, from a report: how long each step of each build
+// took and, from the -ftime-trace clang wrote for each unit, the compile time of the project's own code
+// and of its dependencies, the slowest units, and the headers that cost the own code the most to parse.
+//
+// libmc's ./nob profile writes a report for libmc. build-profile record writes one for any project whose
+// build compiles with $CC: it runs the build with $CC set to build-profile, which then runs as the
+// compiler, adds -ftime-trace to each compile, runs the real compiler and logs what it ran.
 
 #include <stdio.h>
 #include <string.h>
@@ -13,18 +16,39 @@
 #include "mc/encoding/json.h"
 #include "mc/encoding/node.h"
 #include "mc/platform/platform.h"
+#include "mc/text/path.h"
 #include "mc/text/str.h"
 #include "mc/text/table.h"
 
-static const char USAGE[] = "usage: build-profile REPORT\n";
-static const char HELP[] = "Print where the time of a build goes, from the report ./nob profile writes.\n"
-                           "\n"
-                           "usage: build-profile REPORT\n"
-                           "\n"
-                           "example:\n"
-                           "  out/profile/build-profile out/profile/report.json\n";
+static const char USAGE[] = "usage: build-profile REPORT\n"
+                            "       build-profile record [--] COMMAND [ARGUMENT...]\n";
+static const char HELP[] =
+    "Print where the time of a build goes, from clang's -ftime-trace of each unit.\n"
+    "\n"
+    "usage: build-profile REPORT\n"
+    "       build-profile record [--] COMMAND [ARGUMENT...]\n"
+    "\n"
+    "REPORT is what libmc's ./nob profile or build-profile record wrote.\n"
+    "\n"
+    "record runs COMMAND, a build that compiles with $CC, with $CC set to\n"
+    "build-profile. Each compile then gets -ftime-trace and runs with the real\n"
+    "compiler, $CC or cc, which must be clang. It writes\n"
+    "out/build-profile/report.json and prints it. A build that fingerprints its\n"
+    "compile commands, as libmc's does, compiles everything again the next time\n"
+    "it runs without record.\n"
+    "\n"
+    "examples:\n"
+    "  out/profile/build-profile out/profile/report.json\n"
+    "  ./nob clean && deps/libmc/out/release/build-profile record -- ./nob\n";
 
 enum { TOP_COUNT = 10, REPORT_VERSION = 1 };
+
+// A recording runs the build with $CC set to this program, which then runs as the compiler, with the real
+// one in ENV_COMPILER and the directory the recording runs in in ENV_ROOT.
+static const char ENV_COMPILER[] = "BUILD_PROFILE_CC";
+static const char ENV_ROOT[] = "BUILD_PROFILE_ROOT";
+// RECORD_DIR, below the root, holds the recording: the log of every compile and link, the traces and the report.
+static const char RECORD_DIR[] = "out/build-profile";
 
 // Times are in microseconds, as clang's traces record them.
 
@@ -274,6 +298,33 @@ static void print_costliest_headers(Arena *arena, Arena *scratch, const StrMap *
     print_table("Costliest headers in own code, with what each includes; parses under 0.5ms are left out", &table);
 }
 
+// print_heading prints the project and what the report says of the compiler and the machine.
+static void print_heading(Arena *arena, const Node *report)
+{
+    StringBuilder line = str_builder_create(arena, 256);
+    String project = node_get_string(report, S("project"), S("?"));
+    str_builder_append_format(&line, "Build profile of %.*s", (int)project.len, project.data);
+    String compiler = node_get_string(report, S("compiler"), S(""));
+    if (compiler.len > 0) {
+        str_builder_append_format(&line, ": %.*s", (int)compiler.len, compiler.data);
+    }
+    String os = node_get_string(report, S("os"), S(""));
+    String arch = node_get_string(report, S("arch"), S(""));
+    if (os.len > 0) {
+        str_builder_append_format(&line, ", %.*s %.*s", (int)os.len, os.data, (int)arch.len, arch.data);
+    }
+    int64_t cpus = node_get_int(report, S("cpus"), 0);
+    if (cpus > 0) {
+        str_builder_append_format(&line, ", %lld CPUs", (long long)cpus);
+    }
+    int64_t jobs = node_get_int(report, S("jobs"), 0);
+    if (jobs > 0) {
+        str_builder_append_format(&line, ", %lld jobs", (long long)jobs);
+    }
+    String text = str_builder_finish(&line);
+    printf("%.*s\n", (int)text.len, text.data);
+}
+
 [[nodiscard]] static Error print_profile(Arena *arena, Arena *scratch, String report_path, Err *err)
 {
     Node *report;
@@ -305,13 +356,7 @@ static void print_costliest_headers(Arena *arena, Arena *scratch, const StrMap *
         }
     }
 
-    String project = node_get_string(report, S("project"), S("?"));
-    String compiler = node_get_string(report, S("compiler"), S("?"));
-    String os = node_get_string(report, S("os"), S("?"));
-    String arch = node_get_string(report, S("arch"), S("?"));
-    printf("Build profile of %.*s: %.*s, %.*s %.*s, %lld CPUs, %lld jobs\n", (int)project.len, project.data,
-           (int)compiler.len, compiler.data, (int)os.len, os.data, (int)arch.len, arch.data,
-           (long long)node_get_int(report, S("cpus"), 0), (long long)node_get_int(report, S("jobs"), 0));
+    print_heading(arena, report);
     print_builds(arena, builds);
     print_compile_time(arena, units, unit_list->count);
     print_slowest_units(arena, scratch, units, unit_list->count);
@@ -319,22 +364,291 @@ static void print_costliest_headers(Arena *arena, Arena *scratch, const StrMap *
     return ERR_OK;
 }
 
+static bool is_source(String argument)
+{
+    return str_ends_with(argument, S(".c")) || str_ends_with(argument, S(".m"));
+}
+
+// root_relative is path relative to root when it lies below it, and absolute otherwise.
+static String root_relative(Arena *arena, String root, String path)
+{
+    String absolute = path_absolute(arena, path);
+    String relative;
+    return path_relative(root, absolute, &relative) ? relative : absolute;
+}
+
+[[nodiscard]] static Error append_to_log(Arena *arena, String root, String line, Err *err)
+{
+    String path = str_format(arena, "%.*s/%s/compiles.jsonl", (int)root.len, root.data, RECORD_DIR);
+    int fd;
+    Error result = file_open_append(path, &fd, err);
+    if (result != ERR_OK) {
+        return result;
+    }
+    // One write per line, to a file opened to append, so compiles running at once do not mix their lines.
+    result = file_write(fd, line, err);
+    file_close(fd);
+    return result;
+}
+
+// run_as_compiler runs compiler with the arguments this program got, adding -ftime-trace when they compile
+// one source, and logs a compile or a link. Other runs, such as --version, are not logged.
+[[nodiscard]] static Error run_as_compiler(Arena *arena, String compiler, String root, int argc, char **argv,
+                                          int *exit_code, Err *err)
+{
+    StringList command = { 0 };
+    strlist_push(arena, &command, compiler);
+    String source = { 0 };
+    size_t sources = 0;
+    bool links = false;
+    for (int i = 1; i < argc; i++) {
+        String argument = S(argv[i]);
+        strlist_push(arena, &command, argument);
+        bool output = strcmp(argv[i - 1], "-o") == 0;
+        links = links || output;
+        if (!output && is_source(argument)) {
+            source = argument;
+            sources++;
+        }
+    }
+    int64_t started = clock_monotonic_ns();
+    String trace = { 0 };
+    if (sources == 1) {
+        trace = str_format(arena, "%s/traces/%lld-%d.json", RECORD_DIR, (long long)started, process_id());
+        strlist_push(arena, &command,
+                     str_format(arena, "-ftime-trace=%.*s/%.*s", (int)root.len, root.data, (int)trace.len, trace.data));
+    }
+    Error result = process_run_interactive(arena, command, exit_code, err);
+    int64_t ended = clock_monotonic_ns();
+    if (result != ERR_OK || (sources == 0 && !links)) {
+        return result;
+    }
+    StringBuilder line = str_builder_create(arena, 512);
+    str_builder_append_format(&line, "{\"kind\":\"%s\",\"start\":%lld,\"end\":%lld,\"exit\":%d,\"source\":",
+                              sources > 0 ? "compile" : "link", (long long)started, (long long)ended, *exit_code);
+    json_append_quoted(&line, sources == 1 ? root_relative(arena, root, source) : S(""));
+    str_builder_append(&line, S(",\"trace\":"));
+    json_append_quoted(&line, trace);
+    str_builder_append(&line, S("}\n"));
+    return append_to_log(arena, root, str_builder_finish(&line), err);
+}
+
+typedef struct {
+    int64_t start;
+    int64_t end;
+} Interval;
+
+static int compare_intervals(const void *context, const void *a, const void *b)
+{
+    const Interval *x = a;
+    const Interval *y = b;
+    return x->start < y->start ? -1 : x->start > y->start;
+}
+
+// covered is how long at least one of the intervals ran.
+static int64_t covered(Arena *scratch, Interval *intervals, size_t count)
+{
+    sort_stable(scratch, intervals, count, sizeof *intervals, compare_intervals, nullptr);
+    int64_t total = 0;
+    int64_t end = INT64_MIN;
+    for (size_t i = 0; i < count; i++) {
+        int64_t from = intervals[i].start > end ? intervals[i].start : end;
+        if (intervals[i].end > from) {
+            total += intervals[i].end - from;
+            end = intervals[i].end;
+        }
+    }
+    return total;
+}
+
+static Node *int_node(Arena *arena, int64_t value)
+{
+    Node *node = node_create(arena, NODE_INT);
+    node->integer = value;
+    return node;
+}
+
+static Node *step_node(Arena *arena, const char *name, int64_t nanoseconds, size_t units)
+{
+    Node *step = node_create(arena, NODE_MAPPING);
+    node_put(arena, step, S("name"), node_scalar(arena, NODE_STRING, S(name)));
+    Node *seconds_value = node_create(arena, NODE_FLOAT);
+    seconds_value->number = (double)nanoseconds / 1e9;
+    node_put(arena, step, S("seconds"), seconds_value);
+    node_put(arena, step, S("units"), int_node(arena, (int64_t)units));
+    return step;
+}
+
+// write_recording turns the log of a recorded build that took total nanoseconds into a report: one build,
+// named after its command, whose steps are the time compiling, the time only linking, and the time no
+// compiler ran, such as fetching, checking and archiving.
+[[nodiscard]] static Error write_recording(Arena *arena, Arena *scratch, String root, String compiler, String name,
+                                           int64_t total, String report_path, Err *err)
+{
+    String log;
+    Error result = file_read_all(arena, str_format(arena, "%.*s/%s/compiles.jsonl", (int)root.len, root.data, RECORD_DIR),
+                                 &log, err);
+    if (result != ERR_OK) {
+        return result;
+    }
+    StringList lines = strlist_from_lines(arena, log);
+    Interval *compiles = arena_push(arena, (lines.count + 1) * sizeof *compiles);
+    Interval *runs = arena_push(arena, (lines.count + 1) * sizeof *runs);
+    size_t compile_count = 0;
+    size_t run_count = 0;
+    Node *units = node_create(arena, NODE_SEQUENCE);
+    for (size_t i = 0; i < lines.count; i++) {
+        Node *entry;
+        if (lines.items[i].len == 0) {
+            continue;
+        }
+        result = json_parse(arena, lines.items[i], &entry, err);
+        if (result != ERR_OK) {
+            return err_wrap(err, result, "the log of compiles");
+        }
+        Interval run = { node_get_int(entry, S("start"), 0), node_get_int(entry, S("end"), 0) };
+        runs[run_count++] = run;
+        if (!str_equal(node_get_string(entry, S("kind"), S("")), S("compile"))) {
+            continue;
+        }
+        compiles[compile_count++] = run;
+        String trace = node_get_string(entry, S("trace"), S(""));
+        if (trace.len > 0 && node_get_int(entry, S("exit"), 1) == 0) {
+            Node *unit = node_create(arena, NODE_MAPPING);
+            node_put(arena, unit, S("source"), node_scalar(arena, NODE_STRING, node_get_string(entry, S("source"), S(""))));
+            node_put(arena, unit, S("trace"), node_scalar(arena, NODE_STRING, trace));
+            node_append(arena, units, unit);
+        }
+    }
+    int64_t compiling = covered(scratch, compiles, compile_count);
+    int64_t in_compiler = covered(scratch, runs, run_count);
+
+    Node *steps = node_create(arena, NODE_SEQUENCE);
+    node_append(arena, steps, step_node(arena, "Compile", compiling, compile_count));
+    node_append(arena, steps, step_node(arena, "Link", in_compiler - compiling, 0));
+    node_append(arena, steps, step_node(arena, "Outside the compiler", total - in_compiler, 0));
+    Node *build = node_create(arena, NODE_MAPPING);
+    node_put(arena, build, S("name"), node_scalar(arena, NODE_STRING, name));
+    node_put(arena, build, S("steps"), steps);
+    Node *builds = node_create(arena, NODE_SEQUENCE);
+    node_append(arena, builds, build);
+
+    Node *report = node_create(arena, NODE_MAPPING);
+    node_put(arena, report, S("version"), int_node(arena, REPORT_VERSION));
+    node_put(arena, report, S("project"), node_scalar(arena, NODE_STRING, path_base(root)));
+    node_put(arena, report, S("compiler"), node_scalar(arena, NODE_STRING, compiler));
+    node_put(arena, report, S("builds"), builds);
+    node_put(arena, report, S("units"), units);
+    return file_write_all(report_path, json_encode(arena, report), 0644, err);
+}
+
+// record runs command with $CC set to this program and writes what it compiled to the report at report_path.
+[[nodiscard]] static Error record(Arena *arena, Arena *scratch, StringList command, String report_path, Err *err)
+{
+    String compiler;
+    if (!env_get(arena, S("CC"), &compiler) || compiler.len == 0) {
+        compiler = S("cc");
+    }
+    StringList version_command = { 0 };
+    strlist_push(arena, &version_command, compiler);
+    strlist_push(arena, &version_command, S("--version"));
+    ProcessResult version;
+    Error result = process_run(arena, version_command, S(""), &version, err);
+    if (result != ERR_OK) {
+        return result;
+    }
+    String compiler_name = str_first_line(version.stdout_text);
+    if (!str_contains(compiler_name, S("clang"))) {
+        return err_set(err, ERR_UNSUPPORTED,
+                       "recording needs clang's -ftime-trace, and %.*s is \"%.*s\". Set CC to a clang",
+                       (int)compiler.len, compiler.data, (int)compiler_name.len, compiler_name.data);
+    }
+    String self;
+    result = process_executable_path(arena, &self, err);
+    if (result != ERR_OK) {
+        return result;
+    }
+    String root = path_absolute(arena, S("."));
+    String directory = path_join(arena, root, S(RECORD_DIR));
+    result = dir_remove_all(directory, err);
+    if (result == ERR_OK) {
+        result = dir_create_all(path_join(arena, directory, S("traces")), 0755, err);
+    }
+    if (result == ERR_OK) {
+        result = file_write_all(path_join(arena, directory, S("compiles.jsonl")), S(""), 0644, err);
+    }
+    if (result == ERR_OK) {
+        result = env_set(S("CC"), self, err);
+    }
+    if (result == ERR_OK) {
+        result = env_set(S(ENV_COMPILER), compiler, err);
+    }
+    if (result == ERR_OK) {
+        result = env_set(S(ENV_ROOT), root, err);
+    }
+    if (result != ERR_OK) {
+        return result;
+    }
+    String name = str_join(arena, command, S(" "));
+    int64_t started = clock_monotonic_ns();
+    int exit_code;
+    result = process_run_interactive(arena, command, &exit_code, err);
+    int64_t total = clock_monotonic_ns() - started;
+    if (result != ERR_OK) {
+        return result;
+    }
+    if (exit_code != 0) {
+        return err_set(err, ERR_PLATFORM, "%.*s failed with status %d", (int)name.len, name.data, exit_code);
+    }
+    return write_recording(arena, scratch, root, compiler_name, name, total, report_path, err);
+}
+
 int main(int argc, char **argv)
 {
+    Arena *arena = arena_create(0);
+    Arena *scratch = arena_create(0);
+    Err err = { 0 };
+    String compiler;
+    String root;
+    if (env_get(arena, S(ENV_COMPILER), &compiler) && env_get(arena, S(ENV_ROOT), &root)) {
+        int exit_code = 1;
+        if (run_as_compiler(arena, compiler, root, argc, argv, &exit_code, &err) != ERR_OK) {
+            fprintf(stderr, "build-profile: %s\n", err.msg);
+            exit_code = 1;
+        }
+        return exit_code;
+    }
     if (argc == 2 && (strcmp(argv[1], "-h") == 0 || strcmp(argv[1], "--help") == 0)) {
         fputs(HELP, stdout);
         return 0;
     }
-    if (argc != 2) {
-        fprintf(stderr, "error: expected the path of one report\n%s", USAGE);
+    Error result;
+    if (argc >= 2 && strcmp(argv[1], "record") == 0) {
+        int first = argc > 2 && strcmp(argv[2], "--") == 0 ? 3 : 2;
+        if (first >= argc) {
+            fprintf(stderr, "error: record needs the command of a build\n%s", USAGE);
+            return 2;
+        }
+        StringList command = { 0 };
+        for (int i = first; i < argc; i++) {
+            strlist_push(arena, &command, S(argv[i]));
+        }
+        String report = str_format(arena, "%s/report.json", RECORD_DIR);
+        result = record(arena, scratch, command, report, &err);
+        if (result == ERR_OK) {
+            result = print_profile(arena, scratch, report, &err);
+        }
+        if (result != ERR_OK) {
+            fprintf(stderr, "error: %s\n", err.msg);
+        }
+    } else if (argc == 2) {
+        result = print_profile(arena, scratch, S(argv[1]), &err);
+        if (result != ERR_OK) {
+            fprintf(stderr, "error: %s. Run ./nob profile or build-profile record to write a report.\n", err.msg);
+        }
+    } else {
+        fprintf(stderr, "error: expected a report, or record and a command\n%s", USAGE);
         return 2;
-    }
-    Arena *arena = arena_create(0);
-    Arena *scratch = arena_create(0);
-    Err err = { 0 };
-    Error result = print_profile(arena, scratch, S(argv[1]), &err);
-    if (result != ERR_OK) {
-        fprintf(stderr, "error: %s. Run ./nob profile to write a report.\n", err.msg);
     }
     arena_destroy(scratch);
     arena_destroy(arena);

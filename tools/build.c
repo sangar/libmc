@@ -11,6 +11,8 @@
 //     ./nob graph           print the module include graph as Graphviz DOT, cycles in red
 //     ./nob profile         time a full, an own-code and a no-change debug build with clang's -ftime-trace,
 //                           and print where the time goes  -> out/profile/report.json
+//     ./nob build-profile   the tool that prints a profile, and records one of any build that compiles
+//                           with $CC                         -> out/release/build-profile
 //     ./nob cross           compile and archive for every target with zig cc
 //     ./nob clean           remove out/
 //     ./nob hash <dir>      print the deps.lock hash of a directory
@@ -1273,6 +1275,22 @@ static void write_report(const Profile *profile, const Build *build, const char 
     }
 }
 
+// build_tool compiles tools/build-profile.c into binary, against library, which build compiled: with the
+// same flags, so the sanitizers match, but without the trace.
+static void build_tool(const Build *build, const char *library, const char *binary)
+{
+    Build tool = *build;
+    tool.flavor = build->flavor == FLAVOR_PROFILE ? FLAVOR_DEBUG : build->flavor;
+    tool.profile = NULL;
+    Command command = { 0 };
+    push_compile_command(&command, &tool);
+    command_push(&command, "tools/build-profile.c");
+    push_link_libraries(&command, library);
+    command_push(&command, "-o");
+    command_push(&command, binary);
+    run_or_die(&command);
+}
+
 // run_profile times three debug builds into out/profile, compiled with clang's -ftime-trace: a full
 // build, a build of libmc's own code as if one of its headers had just changed, which is the build that
 // has to stay fast, and a build in which nothing changed. It writes out/profile/report.json and prints
@@ -1316,17 +1334,7 @@ static int run_profile(void)
     write_report(profile, &build, compiler, "out/profile/report.json");
     free(profile);
 
-    // The tool links the library just built, so it compiles with the same flags, without the trace.
-    Build tool = build;
-    tool.flavor = FLAVOR_DEBUG;
-    tool.profile = NULL;
-    Command compile_tool = { 0 };
-    push_compile_command(&compile_tool, &tool);
-    command_push(&compile_tool, "tools/build-profile.c");
-    push_link_libraries(&compile_tool, "out/profile/libmc.a");
-    command_push(&compile_tool, "-o");
-    command_push(&compile_tool, "out/profile/build-profile");
-    run_or_die(&compile_tool);
+    build_tool(&build, "out/profile/libmc.a", "out/profile/build-profile");
     Command run = { 0 };
     command_push(&run, "out/profile/build-profile");
     command_push(&run, "out/profile/report.json");
@@ -1413,6 +1421,16 @@ int main(int argc, char **argv)
     if (strcmp(mode, "test") == 0) {
         return build_and_run_tests(&build);
     }
+    // The tool runs as the compiler of every unit a recorded build compiles, so it is optimised and has no sanitizers.
+    if (strcmp(mode, "build-profile") == 0) {
+        configure(&build, FLAVOR_RELEASE, NULL);
+        FileList objects = { 0 };
+        char library[PATH_MAX_LEN];
+        build_library(&build, &objects, library);
+        build_tool(&build, library, "out/release/build-profile");
+        printf("built out/release/build-profile\n");
+        return 0;
+    }
     if (strcmp(mode, "check") == 0) {
         int status = run_checker("check", true);
         status = status != 0 ? status : build_and_run_tests(&build);
@@ -1421,6 +1439,6 @@ int main(int argc, char **argv)
         return status != 0 ? status : build_and_run_tests(&threads);
     }
 
-    fprintf(stderr, "build: unknown mode '%s'\nmodes: build, release, fuzz, tsan, test, check, graph, profile, cross, clean, hash <dir>\n", mode);
+    fprintf(stderr, "build: unknown mode '%s'\nmodes: build, release, fuzz, tsan, test, check, graph, profile, build-profile, cross, clean, hash <dir>\n", mode);
     return 2;
 }
