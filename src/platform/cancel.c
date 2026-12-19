@@ -1,4 +1,4 @@
-#include "mc/concurrency/cancel.h"
+#include "mc/platform/cancel.h"
 
 void cancel_init(Cancel *cancel)
 {

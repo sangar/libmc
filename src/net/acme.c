@@ -1,12 +1,12 @@
 #include "mc/net/acme.h"
 
-#include "mc/concurrency/cancel.h"
+#include "mc/platform/cancel.h"
 #include "mc/crypto/sha256.h"
 #include "mc/encoding/base64.h"
 #include "mc/encoding/json.h"
 #include "mc/net/http.h"
 #include "mc/platform/platform.h"
-#include "tls_acme.h"
+#include "tls.h"
 
 enum {
     MAX_POLLS = 60,

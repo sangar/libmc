@@ -14,7 +14,7 @@
 #include "mc/core/arena.h"
 #include "mc/platform/platform.h"
 #include "mc/text/path.h"
-#include "watch_backend.h"
+#include "watch.h"
 
 // inotify watches single directories, so every directory below the roots
 // gets a watch, and directories that appear later get theirs as they are
