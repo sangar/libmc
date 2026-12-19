@@ -2,7 +2,7 @@
 
 #include <stdint.h>
 
-#include "mc/net/http_server.h"
+#include "mc/net/http_server_types.h"
 
 // Http2 is one HTTP/2 connection without the socket, as Http1 is for
 // HTTP/1.1: bytes from the client go in, complete requests and the bytes to

@@ -4,6 +4,10 @@
 
 #include "mc/text/str.h"
 
+// ColorDepth is how many colours the output shows. COLOR_DEPTH_NONE is plain
+// text without any escape sequence, for pipes, files and NO_COLOR.
+typedef enum ColorDepth { COLOR_DEPTH_NONE, COLOR_DEPTH_16, COLOR_DEPTH_256, COLOR_DEPTH_TRUE } ColorDepth;
+
 typedef struct Rgb {
     uint8_t r;
     uint8_t g;
@@ -38,3 +42,8 @@ Rgb xterm_to_rgb(uint8_t index);
 uint8_t rgb_to_xterm(Rgb color);
 // rgb_to_ansi16 is the nearest of the 16 system colours, as xterm draws them.
 uint8_t rgb_to_ansi16(Rgb color);
+// rgb_dither is the colour to put at cell (x, y) so that a gradient at
+// 256 colours alternates the two palette colours around color in a 4x4
+// ordered pattern instead of banding. At 256 it returns a palette colour;
+// at other depths it returns color, which 16 colours show as the nearest.
+Rgb rgb_dither(Rgb color, ColorDepth depth, int x, int y);

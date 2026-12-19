@@ -16,8 +16,7 @@
 #include "mc/crypto/sha256.h"
 #include "mc/platform/platform.h"
 #include "mc/text/fmt.h"
-#include "tls_acme.h"
-#include "tls_session.h"
+#include "tls.h"
 
 enum {
     PEM_CAPACITY = 4096,

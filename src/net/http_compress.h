@@ -1,6 +1,6 @@
 #pragma once
 
-#include "mc/net/http_server.h"
+#include "mc/net/http_server_types.h"
 
 // http_compress gzips response's body, in arena, as compression says.
 void http_compress(Arena *arena, const HttpServerRequest *request, HttpServerResponse *response,

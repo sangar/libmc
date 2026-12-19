@@ -2,7 +2,7 @@
 
 #include <stdatomic.h>
 
-#include "mc/concurrency/cancel.h"
+#include "mc/platform/cancel.h"
 #include "mc/concurrency/debounce.h"
 #include "mc/concurrency/outbox.h"
 #include "mc/concurrency/queue.h"
