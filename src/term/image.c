@@ -37,6 +37,9 @@ static void append_cells(StringBuilder *out, ImagePlacement placement)
     if (placement.rows > 0) {
         str_builder_append_format(out, ",r=%d", placement.rows);
     }
+    if (placement.z != 0) {
+        str_builder_append_format(out, ",z=%d", placement.z);
+    }
 }
 
 Error image_show_rgb(Arena *arena, String pixels, int width, int height, ImagePlacement placement, String *escapes,

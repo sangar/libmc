@@ -17,7 +17,13 @@ typedef struct ImagePlacement {
     // keeps the picture's aspect; given neither, its own size in pixels.
     int columns;
     int rows;
+    // z orders pictures and text: below 0 the picture is under the text, and
+    // at IMAGE_UNDER_BACKGROUNDS or below under the cells' backgrounds too.
+    // 0, the default, is over the text.
+    int z;
 } ImagePlacement;
+
+enum { IMAGE_UNDER_BACKGROUNDS = -1073741825 };
 
 // image_show_rgb writes to *escapes, in arena, the escape sequences that send
 // width by height pixels, three bytes each in rows from the top, compressed

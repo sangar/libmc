@@ -71,6 +71,10 @@ static void image_sends_a_png_once_and_places_parts_of_it(Test *test)
     test_check_str(test, image_place(a, placement, 96, 48), S("\x1b_Ga=p,i=7,p=1,c=30,r=4,y=96,h=48,C=1,q=2\x1b\\"),
                    "48 rows of its pixels in 4 rows of cells");
     test_check_str(test, image_hide(a, 7), S("\x1b_Ga=d,d=i,i=7,q=2\x1b\\"), "hiding keeps its pixels");
+    placement.z = IMAGE_UNDER_BACKGROUNDS;
+    test_check_str(test, image_place(a, placement, 0, 48),
+                   S("\x1b_Ga=p,i=7,p=1,c=30,r=4,z=-1073741825,y=0,h=48,C=1,q=2\x1b\\"),
+                   "under the text and the cells' backgrounds");
 }
 
 static void image_shows_a_file_in_iterm2(Test *test)
