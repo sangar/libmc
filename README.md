@@ -43,6 +43,8 @@ Then:
 | `./nob test` | Builds and runs the tests under the sanitizers |
 | `./nob check` | Runs the `modern-c` contract checker, then the tests, then the tests again under ThreadSanitizer (see below) |
 | `./nob graph` | Prints the module include graph as Graphviz DOT, cycles in red: `./nob graph \| dot -Tsvg -o out/modules.svg` |
+| `./nob profile` | Times a full build, a rebuild of libmc's own code and a build with nothing to do, in debug with clang's `-ftime-trace`, and prints each step's time, the slowest units and the costliest headers. The report is `out/profile/report.json`; `out/profile/build-profile` prints it again |
+| `./nob build-profile` | Builds `out/release/build-profile`, which prints a report and records one of any build that compiles with `$CC`, such as a project's that uses libmc: `./nob clean && deps/libmc/out/release/build-profile record -- ./nob`. It runs the build with `$CC` set to itself, adds `-ftime-trace` to each compile and runs the real compiler, which must be clang. A build that fingerprints its compile commands, as libmc's does, compiles everything again on its next run without `record` |
 | `./nob tsan` | Library under ThreadSanitizer, for a consumer's threaded tests: `out/tsan/libmc.a` |
 | `./nob fuzz` | Library instrumented for libFuzzer with AddressSanitizer and UBSan, for a consumer's fuzzer; `$CC` must be a clang that has libFuzzer: `out/fuzz/libmc.a` |
 | `./nob cross` | Release library for every platform: `out/<platform>/release/libmc.a` |
