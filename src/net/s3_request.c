@@ -75,3 +75,18 @@ Error s3_presign(Arena *arena, const S3Location *location, const S3Request *requ
                       address.host.data, (int)signing.path.len, signing.path.data, (int)query.len, query.data);
     return ERR_OK;
 }
+
+S3Request s3_list_request(Arena *arena, const S3ListOptions *options)
+{
+    HttpHeader *query = arena_push(arena, 4 * sizeof *query);
+    size_t count = 0;
+    query[count++] = (HttpHeader){ S("list-type"), S("2") };
+    query[count++] = (HttpHeader){ S("prefix"), options->prefix };
+    if (options->delimiter.len > 0) {
+        query[count++] = (HttpHeader){ S("delimiter"), options->delimiter };
+    }
+    if (options->continuation_token.len > 0) {
+        query[count++] = (HttpHeader){ S("continuation-token"), options->continuation_token };
+    }
+    return (S3Request){ .method = S("GET"), .query = query, .query_count = count };
+}

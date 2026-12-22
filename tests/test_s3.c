@@ -774,13 +774,25 @@ static void s3_reaches_a_live_store(Test *test)
                "a presigned GET");
     const HttpHeader if_free[] = { { S("If-None-Match"), S("*") } };
     S3Request put = { .method = S("PUT"), .key = key, .headers = if_free, .header_count = countof(if_free) };
-    test_check(test, send_presigned(test, &location, &put, S("new"), &answer) == 412,
+    S3Failure failure = { 0 };
+    test_check(test, send_presigned(test, &location, &put, S("new"), &answer) == 412 &&
+                         s3_read_failure(test->arena, answer, &failure) &&
+                         str_equal(failure.code, S("PreconditionFailed")),
                "a presigned PUT that refuses to overwrite");
-    const HttpHeader folder[] = { { S("prefix"), prefix }, { S("list-type"), S("2") }, { S("delimiter"), S("/") } };
-    S3Request list = { .method = S("GET"), .query = folder, .query_count = countof(folder) };
+    S3ListOptions folder = { .prefix = str_format(test->arena, "%.*s", (int)prefix.len - 1, prefix.data), .delimiter = S("/") };
+    S3Request list = s3_list_request(test->arena, &folder);
+    S3ListPage page = { 0 };
     test_check(test, send_presigned(test, &location, &list, S(""), &answer) == 200 &&
-                         str_contains(answer, S("<KeyCount>1</KeyCount>")),
-               "a presigned listing");
+                         s3_read_list(test->arena, answer, &page, &err) == ERR_OK && page.objects.count == 0 &&
+                         page.prefixes.count == 1 && str_equal(page.prefixes.items[0], prefix),
+               "a presigned listing shows the folder");
+    S3Location every_bucket = location;
+    every_bucket.bucket = S("");
+    S3Request get_buckets = { .method = S("GET") };
+    S3BucketList buckets = { 0 };
+    test_check(test, send_presigned(test, &every_bucket, &get_buckets, S(""), &answer) == 200 &&
+                         s3_read_buckets(test->arena, answer, &buckets, &err) == ERR_OK && buckets.count > 0,
+               "the buckets");
 
     String dir = { 0 };
     test_check(test, dir_create_temp(test->arena, S("mc-s3-live-"), &dir, &err) == ERR_OK, err.msg);
@@ -949,6 +961,86 @@ static void s3_presign_refuses_what_cannot_work(Test *test)
     }
     test_check(test, s3_presign(test->arena, &valid, &request, MAY_24_2013, 604800, &url, nullptr) == ERR_OK,
                "seven days");
+}
+
+static void s3_read_list_reads_a_folder(Test *test)
+{
+    Arena *a = test->arena;
+    S3ListPage page = { 0 };
+    Err err = { 0 };
+    String body = S("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n"
+                    "<ListBucketResult xmlns=\"http://s3.amazonaws.com/doc/2006-03-01/\">\n"
+                    "  <Name>bucket</Name><Prefix>a/</Prefix><KeyCount>3</KeyCount><Delimiter>/</Delimiter>\n"
+                    "  <IsTruncated>true</IsTruncated><NextContinuationToken>1ueG+/=</NextContinuationToken>\n"
+                    "  <Contents><Key>a/x &amp; &lt;æ&gt;.txt</Key><LastModified>2024-03-13T10:00:00.250Z</LastModified>"
+                    "<ETag>&quot;abc-2&quot;</ETag><Size>6442450944</Size><Owner><ID>me</ID></Owner></Contents>\n"
+                    "  <Contents><Key>a/</Key><LastModified>2024-03-13T10:00:00Z</LastModified><Size>0</Size></Contents>\n"
+                    "  <CommonPrefixes><Prefix>a/b/</Prefix></CommonPrefixes>\n"
+                    "  <CommonPrefixes><Prefix>a/ø/</Prefix></CommonPrefixes>\n"
+                    "</ListBucketResult>");
+    test_check(test, s3_read_list(a, body, &page, &err) == ERR_OK, err.msg);
+    test_check(test, page.objects.count == 2 && page.prefixes.count == 2, "two objects and two folders");
+    if (page.objects.count == 2 && page.prefixes.count == 2) {
+        S3Object first = page.objects.items[0];
+        test_check_str(test, first.key, S("a/x & <æ>.txt"), "an escaped key");
+        test_check_str(test, first.etag, S("abc-2"), "the ETag without quotes");
+        test_check(test, first.size == 6442450944, "a size over 4 GiB");
+        test_check(test, first.last_modified_ns == 1710324000LL * NS_PER_SECOND + 250000000, "LastModified");
+        test_check_str(test, page.objects.items[1].key, S("a/"), "a folder marker");
+        test_check_str(test, page.prefixes.items[1], S("a/ø/"), "a folder");
+    }
+    test_check_str(test, page.next_token, S("1ueG+/="), "the token of the next page");
+
+    test_check(test, s3_read_list(a, S("<ListBucketResult><IsTruncated>false</IsTruncated></ListBucketResult>"), &page,
+                                  &err) == ERR_OK &&
+                         page.objects.count == 0 && page.prefixes.count == 0 && page.next_token.len == 0,
+               "an empty last page");
+}
+
+static void s3_read_list_refuses_other_answers(Test *test)
+{
+    static const char *const OTHERS[] = {
+        "",
+        "<html><body>Sign in to the Wi-Fi</body></html>",
+        "<Error><Code>AccessDenied</Code></Error>",
+        "<ListBucketResult><Contents><Key>cut sho",
+        "<ListBucketResult><IsTruncated>true</IsTruncated></ListBucketResult>",
+    };
+    for (size_t i = 0; i < countof(OTHERS); i++) {
+        S3ListPage page = { 0 };
+        test_check(test, s3_read_list(test->arena, S(OTHERS[i]), &page, nullptr) == ERR_PARSE, OTHERS[i]);
+    }
+}
+
+static void s3_read_buckets_reads_names_and_dates(Test *test)
+{
+    S3BucketList buckets = { 0 };
+    Err err = { 0 };
+    String body = S("<ListAllMyBucketsResult><Owner><ID>1</ID><DisplayName>me</DisplayName></Owner><Buckets>"
+                    "<Bucket><Name>one</Name><CreationDate>2024-03-13T10:00:00.000Z</CreationDate></Bucket>"
+                    "<Bucket><Name>two</Name><CreationDate></CreationDate></Bucket>"
+                    "</Buckets></ListAllMyBucketsResult>");
+    test_check(test, s3_read_buckets(test->arena, body, &buckets, &err) == ERR_OK, err.msg);
+    test_check(test, buckets.count == 2 && str_equal(buckets.items[0].name, S("one")) &&
+                         buckets.items[0].created_ns == 1710324000LL * NS_PER_SECOND &&
+                         str_equal(buckets.items[1].name, S("two")) && buckets.items[1].created_ns == 0,
+               "both buckets, one without a date");
+    test_check(test, s3_read_buckets(test->arena, S("<ListAllMyBucketsResult><Buckets/></ListAllMyBucketsResult>"),
+                                     &buckets, &err) == ERR_OK &&
+                         buckets.count == 0,
+               "no buckets");
+    test_check(test, s3_read_buckets(test->arena, S("<ListBucketResult/>"), &buckets, &err) == ERR_PARSE, "a listing");
+}
+
+static void s3_read_failure_finds_the_code(Test *test)
+{
+    S3Failure failure = { 0 };
+    test_check(test, s3_read_failure(test->arena, S("<Error><Code>NoSuchKey</Code><Message>Gone</Message></Error>"),
+                                     &failure) &&
+                         str_equal(failure.code, S("NoSuchKey")) && str_equal(failure.message, S("Gone")),
+               "S3's code and message");
+    test_check(test, !s3_read_failure(test->arena, S(""), &failure), "the empty answer to a HEAD");
+    test_check(test, !s3_read_failure(test->arena, S("<html>502 Bad Gateway"), &failure), "a proxy's page");
 }
 
 static void sigv4_verify_checks_the_aws_examples(Test *test)
@@ -1169,6 +1261,10 @@ const TestCase S3_TESTS[] = {
     { "s3_presign_matches_the_aws_example", s3_presign_matches_the_aws_example },
     { "s3_presign_signs_what_the_server_receives", s3_presign_signs_what_the_server_receives },
     { "s3_presign_refuses_what_cannot_work", s3_presign_refuses_what_cannot_work },
+    { "s3_read_list_reads_a_folder", s3_read_list_reads_a_folder },
+    { "s3_read_list_refuses_other_answers", s3_read_list_refuses_other_answers },
+    { "s3_read_buckets_reads_names_and_dates", s3_read_buckets_reads_names_and_dates },
+    { "s3_read_failure_finds_the_code", s3_read_failure_finds_the_code },
     { "sigv4_verify_checks_the_aws_examples", sigv4_verify_checks_the_aws_examples },
     { "sigv4_body_decodes_aws_chunked", sigv4_body_decodes_aws_chunked },
     { "sigv4_body_checks_a_signed_trailer", sigv4_body_checks_a_signed_trailer },
