@@ -25,6 +25,10 @@ typedef struct SigV4Credentials {
 
 // sigv4_authorization returns the value of the Authorization header.
 String sigv4_authorization(Arena *arena, SigV4Request request, SigV4Credentials credentials);
+// sigv4_presigned_query returns the request's query with the signature added,
+// for a URL that works until expires_seconds after amz_date. The date goes in
+// the query, so the request needs no X-Amz-Date header.
+String sigv4_presigned_query(Arena *arena, SigV4Request request, SigV4Credentials credentials, int64_t expires_seconds);
 String sigv4_payload_hash(Arena *arena, String payload);
 // sigv4_signing_key derives the key that signs for a day, as YYYYMMDD, region
 // and service, as raw bytes.

@@ -7,6 +7,7 @@
 
 #include "mc/crypto/sha256.h"
 #include "mc/net/s3.h"
+#include "mc/net/s3_request.h"
 #include "mc/net/sigv4_verify.h"
 #include "mc/platform/platform.h"
 #include "mc/text/path.h"
@@ -700,6 +701,33 @@ static void s3_finds_credentials_like_the_aws_tools(Test *test)
     }
 }
 
+// send_presigned sends request to a real store by its presigned URL alone, and returns the status, or 0 without one.
+static int send_presigned(Test *test, const S3Location *location, const S3Request *request, String body, String *answer)
+{
+    Err err = { 0 };
+    String url = { 0 };
+    int64_t now = clock_wall_ns() / NS_PER_SECOND;
+    test_check(test, s3_presign(test->arena, location, request, now, 60, &url, &err) == ERR_OK, err.msg);
+    HttpClientConfig config = { .allow_plain_http = str_starts_with(location->endpoint, S("http://")) };
+    HttpClient *client = nullptr;
+    test_check(test, http_client_create(&config, &client, &err) == ERR_OK, err.msg);
+    if (client == nullptr) {
+        return 0;
+    }
+    HttpRequest http = {
+        .method = request->method,
+        .url = url,
+        .headers = request->headers,
+        .header_count = request->header_count,
+        .body = body,
+    };
+    HttpResponse response = { 0 };
+    test_check(test, http_send(client, test->arena, &http, &response, &err) == ERR_OK, err.msg);
+    http_client_destroy(client);
+    *answer = response.body;
+    return response.status;
+}
+
 // s3_reaches_a_live_store runs only with LIBMC_S3_ENDPOINT and LIBMC_S3_BUCKET set, against a store that
 // exists; LIBMC_S3_REGION and LIBMC_S3_PATH_STYLE=1 set the rest, as MinIO wants.
 static void s3_reaches_a_live_store(Test *test)
@@ -732,6 +760,27 @@ static void s3_reaches_a_live_store(Test *test)
     S3PutOptions options = { .metadata = { metadata, countof(metadata) } };
     String etag = { 0 };
     test_check(test, s3_put(client, nullptr, test->arena, key, S("live"), &options, &etag, &err) == ERR_OK, err.msg);
+
+    S3Location location = {
+        .endpoint = endpoint,
+        .region = config.region.len > 0 ? config.region : S("us-east-1"),
+        .bucket = bucket,
+        .path_style = config.path_style,
+        .credentials = config.credentials,
+    };
+    String answer = { 0 };
+    S3Request get = { .method = S("GET"), .key = key };
+    test_check(test, send_presigned(test, &location, &get, S(""), &answer) == 200 && str_equal(answer, S("live")),
+               "a presigned GET");
+    const HttpHeader if_free[] = { { S("If-None-Match"), S("*") } };
+    S3Request put = { .method = S("PUT"), .key = key, .headers = if_free, .header_count = countof(if_free) };
+    test_check(test, send_presigned(test, &location, &put, S("new"), &answer) == 412,
+               "a presigned PUT that refuses to overwrite");
+    const HttpHeader folder[] = { { S("prefix"), prefix }, { S("list-type"), S("2") }, { S("delimiter"), S("/") } };
+    S3Request list = { .method = S("GET"), .query = folder, .query_count = countof(folder) };
+    test_check(test, send_presigned(test, &location, &list, S(""), &answer) == 200 &&
+                         str_contains(answer, S("<KeyCount>1</KeyCount>")),
+               "a presigned listing");
 
     String dir = { 0 };
     test_check(test, dir_create_temp(test->arena, S("mc-s3-live-"), &dir, &err) == ERR_OK, err.msg);
@@ -778,6 +827,128 @@ static SigV4Problem verify_example(Arena *arena, const SigV4Received *request, S
     SigV4Signature signature;
     SigV4Problem problem = sigv4_read(arena, request, &signature);
     return problem != SIGV4_OK ? problem : sigv4_verify(arena, request, &signature, secret, now, verified);
+}
+
+static S3Location example_location(void)
+{
+    return (S3Location){
+        .endpoint = S("https://s3.amazonaws.com"),
+        .region = S("us-east-1"),
+        .bucket = S("examplebucket"),
+        .credentials = { .access_key = S("AKIAIOSFODNN7EXAMPLE"), .secret_key = S(EXAMPLE_SECRET) },
+    };
+}
+
+static void s3_presign_matches_the_aws_example(Test *test)
+{
+    S3Location location = example_location();
+    S3Request request = { .method = S("GET"), .key = S("test.txt") };
+    String url = { 0 };
+    Err err = { 0 };
+    test_check(test, s3_presign(test->arena, &location, &request, MAY_24_2013, 86400, &url, &err) == ERR_OK, err.msg);
+    test_check_str(test, url,
+                   S("https://examplebucket.s3.amazonaws.com/test.txt?X-Amz-Algorithm=AWS4-HMAC-SHA256"
+                     "&X-Amz-Credential=AKIAIOSFODNN7EXAMPLE%2F20130524%2Fus-east-1%2Fs3%2Faws4_request"
+                     "&X-Amz-Date=20130524T000000Z&X-Amz-Expires=86400&X-Amz-SignedHeaders=host"
+                     "&X-Amz-Signature=aeeed9bbccd4d02ee5c0109b86d86835f995330da4c265957d157751f604d404"),
+                   "the example in AWS's documentation of presigned URLs");
+}
+
+// received_from reads url as the server named by origin would receive it, with that Host and the request's headers.
+static SigV4Received received_from(Test *test, String url, String origin, String host, const S3Request *request)
+{
+    test_check(test, str_starts_with(url, origin), "the URL goes to the endpoint");
+    HttpHeader *headers = arena_push(test->arena, arena_size_mul(request->header_count + 1, sizeof *headers));
+    size_t count = 0;
+    headers[count++] = (HttpHeader){ S("Host"), host };
+    for (size_t i = 0; i < request->header_count; i++) {
+        headers[count++] = request->headers[i];
+    }
+    SigV4Received received = { .method = request->method, .headers = headers, .header_count = count };
+    str_cut(str_slice(url, origin.len, url.len), '?', &received.path, &received.query);
+    return received;
+}
+
+static void s3_presign_signs_what_the_server_receives(Test *test)
+{
+    Arena *a = test->arena;
+    S3Location location = example_location();
+    location.endpoint = S("https://nas.local:9000/");
+    location.path_style = true;
+    location.credentials.session_token = S("token/with+signs==");
+    const HttpHeader headers[] = { { S("Content-Type"), S("text/plain") }, { S("If-None-Match"), S("*") } };
+    S3Request put = { .method = S("PUT"), .key = S("dir/a file+æøå.txt"), .headers = headers, .header_count = countof(headers) };
+    String url = { 0 };
+    Err err = { 0 };
+    test_check(test, s3_presign(a, &location, &put, MAY_24_2013, 900, &url, &err) == ERR_OK, err.msg);
+    SigV4Received received = received_from(test, url, S("https://nas.local:9000"), S("nas.local:9000"), &put);
+    test_check_str(test, received.path, S("/examplebucket/dir/a%20file%2B%C3%A6%C3%B8%C3%A5.txt"),
+                   "the bucket in the path and the key encoded");
+    test_check(test, str_contains(received.query, S("X-Amz-Security-Token=token%2Fwith%2Bsigns%3D%3D")),
+               "the session token in the query");
+    test_check(test, str_contains(received.query, S("X-Amz-SignedHeaders=content-type%3Bhost%3Bif-none-match")),
+               "every header given is signed");
+    SigV4Verified verified;
+    test_check(test, verify_example(a, &received, S(EXAMPLE_SECRET), MAY_24_2013 + 900, &verified) == SIGV4_OK,
+               "a port, an encoded key, a token and signed headers");
+    test_check(test, verify_example(a, &received, S(EXAMPLE_SECRET), MAY_24_2013 + 901, &verified) == SIGV4_EXPIRED,
+               "a second too late");
+    received.header_count--;
+    test_check(test, verify_example(a, &received, S(EXAMPLE_SECRET), MAY_24_2013, &verified) != SIGV4_OK,
+               "If-None-Match left out");
+
+    const HttpHeader query[] = { { S("prefix"), S("a b/") }, { S("list-type"), S("2") }, { S("delimiter"), S("/") } };
+    S3Request list = { .method = S("GET"), .query = query, .query_count = countof(query) };
+    test_check(test, s3_presign(a, &location, &list, MAY_24_2013, 900, &url, &err) == ERR_OK, err.msg);
+    received = received_from(test, url, S("https://nas.local:9000"), S("nas.local:9000"), &list);
+    test_check_str(test, received.path, S("/examplebucket"), "the bucket itself");
+    test_check(test, str_ends_with(str_slice(received.query, 0, received.query.len - strlen("&X-Amz-Signature=") - 64),
+                                   S("&delimiter=%2F&list-type=2&prefix=a%20b%2F")),
+               "the parameters encoded and sorted with the signature's");
+    test_check(test, verify_example(a, &received, S(EXAMPLE_SECRET), MAY_24_2013, &verified) == SIGV4_OK, "a listing");
+
+    location.bucket = S("");
+    location.path_style = false;
+    S3Request buckets = { .method = S("GET") };
+    test_check(test, s3_presign(a, &location, &buckets, MAY_24_2013, 900, &url, &err) == ERR_OK, err.msg);
+    received = received_from(test, url, S("https://nas.local:9000"), S("nas.local:9000"), &buckets);
+    test_check(test, str_equal(received.path, S("/")) &&
+                         verify_example(a, &received, S(EXAMPLE_SECRET), MAY_24_2013, &verified) == SIGV4_OK,
+               "the endpoint itself, to list the buckets");
+}
+
+static void s3_presign_refuses_what_cannot_work(Test *test)
+{
+    S3Location valid = example_location();
+    S3Location ftp = valid;
+    ftp.endpoint = S("ftp://host");
+    S3Location no_endpoint = valid;
+    no_endpoint.endpoint = S("");
+    S3Location no_secret = valid;
+    no_secret.credentials.secret_key = S("");
+    S3Location no_region = valid;
+    no_region.region = S("");
+    S3Location no_bucket = valid;
+    no_bucket.bucket = S("");
+    const struct {
+        const S3Location *location;
+        int64_t expires_seconds;
+        const char *what;
+    } REFUSED[] = {
+        { &ftp, 60, "an endpoint that is not HTTP" }, { &no_endpoint, 60, "no endpoint" },
+        { &no_secret, 60, "no secret key" },          { &no_region, 60, "no region" },
+        { &no_bucket, 60, "a key without a bucket" }, { &valid, 0, "no time at all" },
+        { &valid, 604801, "more than seven days" },
+    };
+    S3Request request = { .method = S("GET"), .key = S("k") };
+    String url = { 0 };
+    for (size_t i = 0; i < countof(REFUSED); i++) {
+        test_check(test, s3_presign(test->arena, REFUSED[i].location, &request, MAY_24_2013, REFUSED[i].expires_seconds,
+                                    &url, nullptr) == ERR_INVALID_ARGUMENT,
+                   REFUSED[i].what);
+    }
+    test_check(test, s3_presign(test->arena, &valid, &request, MAY_24_2013, 604800, &url, nullptr) == ERR_OK,
+               "seven days");
 }
 
 static void sigv4_verify_checks_the_aws_examples(Test *test)
@@ -995,6 +1166,9 @@ const TestCase S3_TESTS[] = {
     { "s3_tries_again_and_stops", s3_tries_again_and_stops },
     { "s3_finds_credentials_like_the_aws_tools", s3_finds_credentials_like_the_aws_tools },
     { "s3_reaches_a_live_store", s3_reaches_a_live_store },
+    { "s3_presign_matches_the_aws_example", s3_presign_matches_the_aws_example },
+    { "s3_presign_signs_what_the_server_receives", s3_presign_signs_what_the_server_receives },
+    { "s3_presign_refuses_what_cannot_work", s3_presign_refuses_what_cannot_work },
     { "sigv4_verify_checks_the_aws_examples", sigv4_verify_checks_the_aws_examples },
     { "sigv4_body_decodes_aws_chunked", sigv4_body_decodes_aws_chunked },
     { "sigv4_body_checks_a_signed_trailer", sigv4_body_checks_a_signed_trailer },
