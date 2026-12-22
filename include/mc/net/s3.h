@@ -4,19 +4,13 @@
 #include "mc/core/arena.h"
 #include "mc/core/error.h"
 #include "mc/net/http.h"
+#include "mc/net/s3_request.h"
 #include "mc/text/str.h"
 
 // An S3 client for one bucket, on AWS S3 or a store that speaks its API, such
 // as MinIO, Cloudflare R2 or Backblaze B2. Requests go over mc/net/http and
 // are signed with AWS Signature Version 4. Transient failures, from the
 // network or as 429 and 5xx statuses, are tried again with a short backoff.
-
-typedef struct S3Credentials {
-    String access_key;
-    String secret_key;
-    // session_token comes with temporary credentials; empty for long-term keys.
-    String session_token;
-} S3Credentials;
 
 // s3_credentials_from_environment finds credentials the way the AWS tools do:
 // AWS_ACCESS_KEY_ID and AWS_SECRET_ACCESS_KEY with AWS_SESSION_TOKEN, else the

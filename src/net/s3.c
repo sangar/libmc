@@ -1,11 +1,11 @@
 #include "mc/net/s3.h"
 
-#include "mc/container/sort.h"
 #include "mc/crypto/sigv4.h"
 #include "mc/encoding/xml.h"
 #include "mc/platform/platform.h"
 #include "mc/text/fmt.h"
 #include "mc/text/path.h"
+#include "s3_url.h"
 
 enum {
     DEFAULT_ATTEMPTS = 3,
@@ -24,11 +24,8 @@ struct S3Client {
     // arena holds the copy of the configuration and the pool.
     Arena *arena;
     S3Config config;
-    String scheme;
-    // host is the Host header: the bucket's host name when virtual-hosted, with the port when it is not the default.
-    String host;
-    // host_name is host without the port, the one host requests may go to.
-    String host_name;
+    // address.host_name is the one host requests may go to.
+    S3Address address;
     HttpClientConfig http;
     // mutex guards the idle connections, which requests borrow one at a time.
     Mutex mutex;
@@ -104,43 +101,6 @@ Error s3_credentials_from_environment(Arena *arena, S3Credentials *credentials, 
 
 // ---- the client ----
 
-// parse_endpoint splits scheme://host[:port][/...] into the scheme, the Host header and the host name.
-[[nodiscard]] static Error parse_endpoint(Arena *arena, String endpoint, S3Client *client, Err *err)
-{
-    int n = (int)endpoint.len;
-    size_t separator = 0;
-    if (!str_find(endpoint, S("://"), &separator)) {
-        return err_set(err, ERR_INVALID_ARGUMENT, "s3: endpoint %.*s: want scheme://host[:port]", n, endpoint.data);
-    }
-    String scheme = str_slice(endpoint, 0, separator);
-    bool https = str_equal(scheme, S("https"));
-    String host = { 0 };
-    String path = { 0 };
-    str_cut(str_slice(endpoint, separator + 3, endpoint.len), '/', &host, &path);
-    if (!https && !str_equal(scheme, S("http"))) {
-        return err_set(err, ERR_INVALID_ARGUMENT, "s3: endpoint %.*s: want http:// or https://", n, endpoint.data);
-    }
-    if ((https && str_ends_with(host, S(":443"))) || (!https && str_ends_with(host, S(":80")))) {
-        host = str_slice(host, 0, host.len - (https ? 4 : 3));
-    }
-    // The host name ends at the port's colon, or after the bracket of an IPv6 address.
-    String name = host;
-    size_t colon = 0;
-    size_t bracket = 0;
-    if (str_starts_with(host, S("["))) {
-        name = str_find_char(host, ']', &bracket) ? str_slice(host, 0, bracket + 1) : host;
-    } else if (str_find_last_char(host, ':', &colon)) {
-        name = str_slice(host, 0, colon);
-    }
-    if (name.len == 0) {
-        return err_set(err, ERR_INVALID_ARGUMENT, "s3: endpoint %.*s has no host", n, endpoint.data);
-    }
-    client->scheme = str_copy(arena, scheme);
-    client->host = str_copy(arena, host);
-    client->host_name = str_copy(arena, name);
-    return ERR_OK;
-}
-
 Error s3_client_create(const S3Config *config, S3Client **client, Err *err)
 {
     if (config->bucket.len == 0) {
@@ -172,24 +132,18 @@ Error s3_client_create(const S3Config *config, S3Client **client, Err *err)
     String endpoint = config->endpoint.len > 0
                           ? config->endpoint
                           : str_format(arena, "https://s3.%.*s.amazonaws.com", (int)region.len, region.data);
-    Error e = parse_endpoint(arena, endpoint, created, err);
+    Error e = s3_address(arena, endpoint, config->bucket, config->path_style, &created->address, err);
     if (e != ERR_OK) {
         arena_destroy(arena);
         return e;
     }
-    if (!config->path_style) {
-        created->host = str_format(arena, "%.*s.%.*s", (int)config->bucket.len, config->bucket.data,
-                                   (int)created->host.len, created->host.data);
-        created->host_name = str_format(arena, "%.*s.%.*s", (int)config->bucket.len, config->bucket.data,
-                                        (int)created->host_name.len, created->host_name.data);
-    }
     created->http = (HttpClientConfig){
         .ca_file = str_copy(arena, config->ca_file),
         .user_agent = str_copy(arena, config->user_agent),
-        .allowed_hosts = &created->host_name,
+        .allowed_hosts = &created->address.host_name,
         .allowed_host_count = 1,
         .stall_timeout_ms = created->config.stall_timeout_ms,
-        .allow_plain_http = str_equal(created->scheme, S("http")),
+        .allow_plain_http = str_equal(created->address.scheme, S("http")),
     };
     // Creating one connection up front reports a missing CA bundle here rather than on the first request.
     HttpClient *first = nullptr;
@@ -321,7 +275,8 @@ static String strip_quotes(String s)
 
 // ---- requests ----
 
-typedef struct S3Request {
+// S3Call is one request of the client, with the body it sends or receives.
+typedef struct S3Call {
     String method;
     // key is empty for the bucket itself.
     String key;
@@ -333,45 +288,7 @@ typedef struct S3Request {
     String body;
     const HttpFileBody *body_file;
     const HttpDownload *download;
-} S3Request;
-
-static String canonical_path(Arena *arena, const S3Client *client, String key)
-{
-    StringBuilder path = str_builder_create(arena, 128);
-    str_builder_append_char(&path, '/');
-    if (client->config.path_style) {
-        str_builder_append(&path, client->config.bucket);
-        if (key.len > 0) {
-            str_builder_append_char(&path, '/');
-        }
-    }
-    str_builder_append(&path, str_percent_encode(arena, key, true));
-    return str_builder_finish(&path);
-}
-
-static int compare_parameters(const void *context, const void *a, const void *b)
-{
-    const HttpHeader *x = a;
-    const HttpHeader *y = b;
-    int order = str_compare(x->name, y->name);
-    return order != 0 ? order : str_compare(x->value, y->value);
-}
-
-static String canonical_query(Arena *arena, const S3Request *request)
-{
-    HttpHeader *sorted = arena_push(arena, arena_size_mul(request->query_count + 1, sizeof *sorted));
-    for (size_t i = 0; i < request->query_count; i++) {
-        sorted[i] = (HttpHeader){ str_percent_encode(arena, request->query[i].name, false),
-                                  str_percent_encode(arena, request->query[i].value, false) };
-    }
-    sort_stable(arena, sorted, request->query_count, sizeof *sorted, compare_parameters, nullptr);
-    StringBuilder query = str_builder_create(arena, 128);
-    for (size_t i = 0; i < request->query_count; i++) {
-        str_builder_append_format(&query, "%s%.*s=%.*s", i > 0 ? "&" : "", (int)sorted[i].name.len,
-                                  sorted[i].name.data, (int)sorted[i].value.len, sorted[i].value.data);
-    }
-    return str_builder_finish(&query);
-}
+} S3Call;
 
 static String header_line(Arena *arena, String name, String value)
 {
@@ -379,10 +296,10 @@ static String header_line(Arena *arena, String name, String value)
 }
 
 // build_http signs request and fills http with the URL and headers, in arena.
-static void build_http(Arena *arena, const S3Client *client, const S3Request *request, HttpRequest *http)
+static void build_http(Arena *arena, const S3Client *client, const S3Call *request, HttpRequest *http)
 {
-    String path = canonical_path(arena, client, request->key);
-    String query = canonical_query(arena, request);
+    String path = s3_canonical_path(arena, client->config.bucket, client->config.path_style, request->key);
+    String query = s3_canonical_query(arena, request->query, request->query_count);
     String payload_hash = request->body_file != nullptr ? S(UNSIGNED_PAYLOAD) : sigv4_payload_hash(arena, request->body);
     String amz_date = sigv4_date(arena, clock_wall_ns() / NS_PER_SECOND);
     String token = client->config.credentials.session_token;
@@ -405,7 +322,7 @@ static void build_http(Arena *arena, const S3Client *client, const S3Request *re
         .method = request->method,
         .path = path,
         .query = query,
-        .host = client->host,
+        .host = client->address.host,
         .amz_date = amz_date,
         .headers = signed_lines,
         .payload_hash = payload_hash,
@@ -422,9 +339,9 @@ static void build_http(Arena *arena, const S3Client *client, const S3Request *re
     headers[count++] = (HttpHeader){ S("Accept-Encoding"), S("identity") };
     *http = (HttpRequest){
         .method = request->method,
-        .url = str_format(arena, "%.*s://%.*s%.*s%s%.*s", (int)client->scheme.len, client->scheme.data,
-                          (int)client->host.len, client->host.data, (int)path.len, path.data, query.len > 0 ? "?" : "",
-                          (int)query.len, query.data),
+        .url = str_format(arena, "%.*s://%.*s%.*s%s%.*s", (int)client->address.scheme.len, client->address.scheme.data,
+                          (int)client->address.host.len, client->address.host.data, (int)path.len, path.data,
+                          query.len > 0 ? "?" : "", (int)query.len, query.data),
         .headers = headers,
         .header_count = count,
         .body = request->body,
@@ -449,7 +366,7 @@ static bool retryable(Error e, int status)
 }
 
 // send sends request, trying again as retryable allows, and leaves the last status in response.
-[[nodiscard]] static Error send(S3Client *client, Cancel *cancel, Arena *arena, const S3Request *request,
+[[nodiscard]] static Error send(S3Client *client, Cancel *cancel, Arena *arena, const S3Call *request,
                                 HttpResponse *response, Err *err)
 {
     HttpClient *http = nullptr;
@@ -490,7 +407,7 @@ static bool retryable(Error e, int status)
 }
 
 // fail_status describes a response whose status is an error, with S3's code and message when the body has them.
-[[nodiscard]] static Error fail_status(Arena *arena, const S3Request *request, const HttpResponse *response, Err *err)
+[[nodiscard]] static Error fail_status(Arena *arena, const S3Call *request, const HttpResponse *response, Err *err)
 {
     String key = request->key.len > 0 ? request->key : S("/");
     String code = xml_find(arena, response->body, S("Code"));
@@ -504,7 +421,7 @@ static bool retryable(Error e, int status)
 }
 
 // call sends request and turns a status that is not 2xx into the error.
-[[nodiscard]] static Error call(S3Client *client, Cancel *cancel, Arena *arena, const S3Request *request,
+[[nodiscard]] static Error call(S3Client *client, Cancel *cancel, Arena *arena, const S3Call *request,
                                 HttpResponse *response, Err *err)
 {
     Error e = send(client, cancel, arena, request, response, err);
@@ -583,7 +500,7 @@ static size_t put_headers(Arena *arena, const S3PutOptions *options, HttpHeader 
 {
     HttpHeader *headers = nullptr;
     size_t header_count = put_headers(arena, options, &headers);
-    S3Request request = {
+    S3Call request = {
         .method = S("PUT"),
         .key = key,
         .headers = headers,
@@ -609,7 +526,7 @@ Error s3_put(S3Client *client, Cancel *cancel, Arena *arena, String key, String 
 static void abort_upload(S3Client *client, Arena *arena, String key, String upload_id)
 {
     const HttpHeader query[] = { { S("uploadId"), upload_id } };
-    S3Request request = { .method = S("DELETE"), .key = key, .query = query, .query_count = countof(query) };
+    S3Call request = { .method = S("DELETE"), .key = key, .query = query, .query_count = countof(query) };
     HttpResponse response = { 0 };
     // It goes out even when the upload was cancelled, so the store does not keep the parts.
     (void)send(client, nullptr, arena, &request, &response, nullptr);
@@ -623,7 +540,7 @@ static void abort_upload(S3Client *client, Arena *arena, String key, String uplo
         String part_number = str_format(arena, "%lld", (long long)number);
         const HttpHeader query[] = { { S("partNumber"), part_number }, { S("uploadId"), upload_id } };
         HttpFileBody part = { .fd = fd, .offset = offset, .length = part_size < size - offset ? part_size : size - offset };
-        S3Request request = {
+        S3Call request = {
             .method = S("PUT"),
             .key = key,
             .query = query,
@@ -653,7 +570,7 @@ static void abort_upload(S3Client *client, Arena *arena, String key, String uplo
     HttpHeader *headers = nullptr;
     size_t header_count = put_headers(arena, options, &headers);
     const HttpHeader start_query[] = { { S("uploads"), S("") } };
-    S3Request start = {
+    S3Call start = {
         .method = S("POST"),
         .key = key,
         .query = start_query,
@@ -676,7 +593,7 @@ static void abort_upload(S3Client *client, Arena *arena, String key, String uplo
     str_builder_append(&complete, S("</CompleteMultipartUpload>"));
     if (e == ERR_OK) {
         const HttpHeader query[] = { { S("uploadId"), upload_id } };
-        S3Request finish = {
+        S3Call finish = {
             .method = S("POST"),
             .key = key,
             .query = query,
@@ -715,7 +632,7 @@ Error s3_put_file(S3Client *client, Cancel *cancel, Arena *arena, String key, in
 
 Error s3_get(S3Client *client, Cancel *cancel, Arena *arena, String key, String *body, S3Object *object, Err *err)
 {
-    S3Request request = { .method = S("GET"), .key = key };
+    S3Call request = { .method = S("GET"), .key = key };
     HttpResponse response = { 0 };
     Error e = call(client, cancel, arena, &request, &response, err);
     if (e == ERR_OK) {
@@ -729,7 +646,7 @@ Error s3_get(S3Client *client, Cancel *cancel, Arena *arena, String key, String 
 Error s3_get_file(S3Client *client, Cancel *cancel, Arena *arena, String key, int fd, S3Object *object, Err *err)
 {
     HttpDownload download = { .fd = fd };
-    S3Request request = { .method = S("GET"), .key = key, .download = &download };
+    S3Call request = { .method = S("GET"), .key = key, .download = &download };
     HttpResponse response = { 0 };
     Error e = call(client, cancel, arena, &request, &response, err);
     if (e == ERR_OK) {
@@ -741,7 +658,7 @@ Error s3_get_file(S3Client *client, Cancel *cancel, Arena *arena, String key, in
 
 Error s3_head(S3Client *client, Cancel *cancel, Arena *arena, String key, S3Object *object, Err *err)
 {
-    S3Request request = { .method = S("HEAD"), .key = key };
+    S3Call request = { .method = S("HEAD"), .key = key };
     HttpResponse response = { 0 };
     Error e = call(client, cancel, arena, &request, &response, err);
     if (e == ERR_OK) {
@@ -752,7 +669,7 @@ Error s3_head(S3Client *client, Cancel *cancel, Arena *arena, String key, S3Obje
 
 Error s3_delete(S3Client *client, Cancel *cancel, Arena *arena, String key, Err *err)
 {
-    S3Request request = { .method = S("DELETE"), .key = key };
+    S3Call request = { .method = S("DELETE"), .key = key };
     HttpResponse response = { 0 };
     Error e = call(client, cancel, arena, &request, &response, err);
     return e == ERR_NOT_FOUND ? ERR_OK : e;
@@ -824,7 +741,7 @@ Error s3_list(S3Client *client, Cancel *cancel, Arena *arena, String prefix, S3O
         if (token.len > 0) {
             query[query_count++] = (HttpHeader){ S("continuation-token"), token };
         }
-        S3Request request = { .method = S("GET"), .query = query, .query_count = query_count };
+        S3Call request = { .method = S("GET"), .query = query, .query_count = query_count };
         HttpResponse response = { 0 };
         e = call(client, cancel, page, &request, &response, err);
         if (e == ERR_OK) {
@@ -849,7 +766,7 @@ Error s3_create_bucket(S3Client *client, Cancel *cancel, Arena *arena, Err *err)
                                    "<CreateBucketConfiguration><LocationConstraint>%.*s</LocationConstraint>"
                                    "</CreateBucketConfiguration>",
                                    (int)region.len, region.data);
-    S3Request request = { .method = S("PUT"), .body = body };
+    S3Call request = { .method = S("PUT"), .body = body };
     HttpResponse response = { 0 };
     Error e = send(client, cancel, arena, &request, &response, err);
     if (e != ERR_OK || is_success(response.status)) {
