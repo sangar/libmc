@@ -129,7 +129,7 @@ static const char *const EXPAT_DIRECTORIES[] = { "deps/expat/lib" };
 static const char *const LLHTTP_DIRECTORIES[] = { "deps/llhttp/src" };
 static const char *const LLHTTP_FLAGS[] = { "-std=c11", "-w", "-Ideps/llhttp/include" };
 // xmltok.c includes xmltok_impl.c and xmltok_ns.c, which are kept in lib/included so they are not compiled alone.
-static const char *const EXPAT_FLAGS[] = { "-std=c11", "-w", "-Isrc/encoding", "-Ideps/expat/lib/included" };
+static const char *const EXPAT_FLAGS[] = { "-std=c11", "-w", "-Ideps/expat/lib/included" };
 // HAVE_UNISTD_H is what zlib's configure step finds on macOS and Linux.
 static const char *const ZLIB_FLAGS[] = { "-std=c11", "-w", "-DHAVE_UNISTD_H=1" };
 
@@ -180,7 +180,7 @@ static const Dependency DEPENDENCIES[] = {
     { MD4C_DIRECTORIES, sizeof MD4C_DIRECTORIES / sizeof *MD4C_DIRECTORIES, C11_FLAGS,
       sizeof C11_FLAGS / sizeof *C11_FLAGS, NULL },
     { EXPAT_DIRECTORIES, sizeof EXPAT_DIRECTORIES / sizeof *EXPAT_DIRECTORIES, EXPAT_FLAGS,
-      sizeof EXPAT_FLAGS / sizeof *EXPAT_FLAGS, NULL },
+      sizeof EXPAT_FLAGS / sizeof *EXPAT_FLAGS, "src/encoding/expat" },
     { LLHTTP_DIRECTORIES, sizeof LLHTTP_DIRECTORIES / sizeof *LLHTTP_DIRECTORIES, LLHTTP_FLAGS,
       sizeof LLHTTP_FLAGS / sizeof *LLHTTP_FLAGS, NULL },
     { CURL_DIRECTORIES, sizeof CURL_DIRECTORIES / sizeof *CURL_DIRECTORIES, CURL_FLAGS,
@@ -192,7 +192,9 @@ static const Dependency DEPENDENCIES[] = {
 // DEPENDENCY_INPUTS shape what the dependencies compile to: deps.lock pins their sources and headers, and the
 // rest is their configuration that lives in libmc. A change to any of them rebuilds everything.
 static const char *const DEPENDENCY_INPUTS[] = {
-    "deps.lock", "src/net/mbedtls_user_config.h", "src/encoding/expat_config.h", "src/net/curl/linux/curl_config.h",
+    "deps.lock", "src/net/mbedtls_user_config.h", "src/encoding/expat/linux/expat_config.h",
+    "src/encoding/expat/macos/expat_config.h", "src/encoding/expat/macos/random_arc4random_buf.h",
+    "src/net/curl/linux/curl_config.h",
     "src/net/curl/macos/curl_config.h", "src/net/macos-sdk/SystemConfiguration/SCDynamicStoreCopySpecific.h",
     "src/net/macos-sdk/SystemConfiguration/SCNetworkConfiguration.h", "src/net/macos-sdk/arpa/nameser.h",
     "src/net/macos-sdk/arpa/nameser_compat.h", "src/net/macos-sdk/notify.h", "src/net/c-ares/linux/ares_config.h",
