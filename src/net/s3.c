@@ -1,17 +1,16 @@
 #include "mc/net/s3.h"
 
 #include "mc/crypto/sigv4.h"
-#include "mc/encoding/xml.h"
 #include "mc/platform/platform.h"
 #include "mc/text/fmt.h"
 #include "mc/text/path.h"
+#include "s3_reply.h"
 #include "s3_url.h"
 
 enum {
     DEFAULT_ATTEMPTS = 3,
     DEFAULT_STALL_TIMEOUT_MS = 60 * 1000,
     INITIAL_POOL_CAPACITY = 4,
-    INITIAL_LIST_CAPACITY = 64,
     MAX_PUT_HEADERS = 3,
 };
 
@@ -186,93 +185,6 @@ static void give_back(S3Client *client, HttpClient *http)
     mutex_unlock(&client->mutex);
 }
 
-// ---- dates ----
-
-static int64_t digits(String s, size_t start, size_t end)
-{
-    uint64_t value = 0;
-    return str_parse_u64(str_slice(s, start, end), &value) ? (int64_t)value : 0;
-}
-
-static int64_t unix_ns(int64_t year, int64_t month, int64_t day, int64_t hour, int64_t minute, int64_t second)
-{
-    int64_t days = civil_to_days((CivilDate){ .year = year, .month = (unsigned)month, .day = (unsigned)day });
-    return (((days * 24 + hour) * 60 + minute) * 60 + second) * NS_PER_SECOND;
-}
-
-// parse_iso8601 reads 2024-03-13T10:00:00.123Z, as ListObjectsV2 writes LastModified; 0 when it is not that.
-static int64_t parse_iso8601(String s)
-{
-    if (s.len < 19 || s.data[4] != '-' || s.data[7] != '-' || s.data[10] != 'T') {
-        return 0;
-    }
-    int64_t ns = unix_ns(digits(s, 0, 4), digits(s, 5, 7), digits(s, 8, 10), digits(s, 11, 13), digits(s, 14, 16),
-                         digits(s, 17, 19));
-    if (s.len > 20 && s.data[19] == '.') {
-        int64_t scale = NS_PER_SECOND;
-        for (size_t i = 20; i < s.len && s.data[i] >= '0' && s.data[i] <= '9' && scale > 1; i++) {
-            scale /= 10;
-            ns += (s.data[i] - '0') * scale;
-        }
-    }
-    return ns;
-}
-
-// parse_http_date reads Wed, 13 Mar 2024 10:00:00 GMT, as Last-Modified carries it; 0 when it is not that.
-static int64_t parse_http_date(Arena *arena, String s)
-{
-    static const char *const MONTHS[] = { "Jan", "Feb", "Mar", "Apr", "May", "Jun",
-                                          "Jul", "Aug", "Sep", "Oct", "Nov", "Dec" };
-    StringList fields = str_fields(arena, s);
-    if (fields.count < 5 || fields.items[4].len != 8) {
-        return 0;
-    }
-    int64_t month = 0;
-    for (size_t i = 0; i < countof(MONTHS); i++) {
-        if (str_equal(fields.items[2], S(MONTHS[i]))) {
-            month = (int64_t)i + 1;
-        }
-    }
-    if (month == 0) {
-        return 0;
-    }
-    String clock = fields.items[4];
-    return unix_ns(digits(fields.items[3], 0, 4), month, digits(fields.items[1], 0, 2), digits(clock, 0, 2),
-                   digits(clock, 3, 5), digits(clock, 6, 8));
-}
-
-// ---- XML ----
-
-// xml_text returns the text of the first element called name in events[from, to), or "" when it is absent or empty.
-static String xml_text(const XmlEvents *events, size_t from, size_t to, String name)
-{
-    for (size_t i = from; i < to; i++) {
-        if (events->items[i].kind == XML_EVENT_START && str_equal(events->items[i].name, name)) {
-            bool has_text = i + 1 < to && events->items[i + 1].kind == XML_EVENT_TEXT;
-            return has_text ? events->items[i + 1].text : S("");
-        }
-    }
-    return S("");
-}
-
-// xml_find returns the text of the first element called name in body, or "" when the body is not XML or lacks it.
-static String xml_find(Arena *arena, String body, String name)
-{
-    XmlEvents events = { 0 };
-    if (body.len == 0 || xml_parse(arena, body, &events, nullptr) != ERR_OK) {
-        return S("");
-    }
-    return xml_text(&events, 0, events.count, name);
-}
-
-static String strip_quotes(String s)
-{
-    if (s.len >= 2 && s.data[0] == '"' && s.data[s.len - 1] == '"') {
-        return str_slice(s, 1, s.len - 1);
-    }
-    return s;
-}
-
 // ---- requests ----
 
 // S3Call is one request of the client, with the body it sends or receives.
@@ -410,8 +322,10 @@ static bool retryable(Error e, int status)
 [[nodiscard]] static Error fail_status(Arena *arena, const S3Call *request, const HttpResponse *response, Err *err)
 {
     String key = request->key.len > 0 ? request->key : S("/");
-    String code = xml_find(arena, response->body, S("Code"));
-    String message = xml_find(arena, response->body, S("Message"));
+    S3Failure failure = { .code = S(""), .message = S("") };
+    (void)s3_read_failure(arena, response->body, &failure);
+    String code = failure.code;
+    String message = failure.message;
     Error e = response->status == 404 && !str_equal(code, S("NoSuchBucket")) && !str_equal(code, S("NoSuchUpload"))
                   ? ERR_NOT_FOUND
                   : ERR_NETWORK;
@@ -448,11 +362,11 @@ static S3Object describe(Arena *arena, String key, const HttpResponse *response)
         if (str_starts_with(name, S(META_PREFIX))) {
             metadata[object.metadata.count++] = (HttpHeader){ str_slice(name, prefix, name.len), value };
         } else if (str_equal(name, S("etag"))) {
-            object.etag = strip_quotes(value);
+            object.etag = s3_strip_quotes(value);
         } else if (str_equal(name, S("content-length")) && str_parse_i64(value, &number)) {
             object.size = number;
         } else if (str_equal(name, S("last-modified"))) {
-            object.last_modified_ns = parse_http_date(arena, value);
+            object.last_modified_ns = s3_http_date(arena, value);
         } else if (str_equal(name, S("content-type"))) {
             object.content_type = value;
         }
@@ -512,7 +426,7 @@ static size_t put_headers(Arena *arena, const S3PutOptions *options, HttpHeader 
     Error e = call(client, cancel, arena, &request, &response, err);
     if (e == ERR_OK) {
         String value = { 0 };
-        *etag = http_response_header(&response, S("ETag"), &value) ? strip_quotes(value) : S("");
+        *etag = http_response_header(&response, S("ETag"), &value) ? s3_strip_quotes(value) : S("");
     }
     return e;
 }
@@ -557,7 +471,7 @@ static void abort_upload(S3Client *client, Arena *arena, String key, String uplo
             return err_set(err, ERR_NETWORK, "s3: PUT %.*s part %.*s: no ETag in the response", (int)key.len,
                            key.data, (int)part_number.len, part_number.data);
         }
-        etag = strip_quotes(etag);
+        etag = s3_strip_quotes(etag);
         str_builder_append_format(complete, "<Part><PartNumber>%.*s</PartNumber><ETag>\"%.*s\"</ETag></Part>",
                                   (int)part_number.len, part_number.data, (int)etag.len, etag.data);
     }
@@ -583,7 +497,7 @@ static void abort_upload(S3Client *client, Arena *arena, String key, String uplo
     if (e != ERR_OK) {
         return e;
     }
-    String upload_id = xml_find(arena, response.body, S("UploadId"));
+    String upload_id = s3_xml_find(arena, response.body, S("UploadId"));
     if (upload_id.len == 0) {
         return err_set(err, ERR_NETWORK, "s3: POST %.*s: no UploadId in the response", (int)key.len, key.data);
     }
@@ -602,13 +516,13 @@ static void abort_upload(S3Client *client, Arena *arena, String key, String uplo
         };
         e = call(client, cancel, arena, &finish, &response, err);
         // S3 can answer 200 and still fail the upload, with an Error document for the body.
-        String code = e == ERR_OK ? xml_find(arena, response.body, S("Code")) : S("");
+        String code = e == ERR_OK ? s3_xml_find(arena, response.body, S("Code")) : S("");
         if (code.len > 0) {
-            String message = xml_find(arena, response.body, S("Message"));
+            String message = s3_xml_find(arena, response.body, S("Message"));
             e = err_set(err, ERR_NETWORK, "s3: POST %.*s: %.*s: %.*s", (int)key.len, key.data, (int)code.len,
                         code.data, (int)message.len, message.data);
         } else if (e == ERR_OK) {
-            *etag = strip_quotes(xml_find(arena, response.body, S("ETag")));
+            *etag = s3_strip_quotes(s3_xml_find(arena, response.body, S("ETag")));
         }
     }
     if (e != ERR_OK) {
@@ -675,79 +589,34 @@ Error s3_delete(S3Client *client, Cancel *cancel, Arena *arena, String key, Err 
     return e == ERR_NOT_FOUND ? ERR_OK : e;
 }
 
-static void push_object(Arena *arena, S3ObjectList *objects, S3Object object)
-{
-    if (objects->items == nullptr) {
-        objects->capacity = INITIAL_LIST_CAPACITY;
-        objects->items = arena_push(arena, arena_size_mul(objects->capacity, sizeof *objects->items));
-    } else {
-        objects->items = arena_grow(arena, objects->items, &objects->capacity, objects->count, sizeof *objects->items);
-    }
-    objects->items[objects->count++] = object;
-}
-
-// list_page adds the objects of one ListObjectsV2 page to objects, in arena, and returns the token of the next
-// page, or "" after the last; the token lives in page.
-[[nodiscard]] static Error list_page(Arena *arena, Arena *page, String body, S3ObjectList *objects, String *token,
-                                     Err *err)
-{
-    XmlEvents events = { 0 };
-    Error e = xml_parse(page, body, &events, err);
-    if (e != ERR_OK) {
-        return err_wrap(err, e, "s3: list");
-    }
-    for (size_t i = 0; i < events.count; i++) {
-        if (events.items[i].kind != XML_EVENT_START || !str_equal(events.items[i].name, S("Contents"))) {
-            continue;
-        }
-        size_t end = i + 1;
-        while (end < events.count &&
-               !(events.items[end].kind == XML_EVENT_END && str_equal(events.items[end].name, S("Contents")))) {
-            end++;
-        }
-        int64_t size = 0;
-        (void)str_parse_i64(xml_text(&events, i, end, S("Size")), &size);
-        push_object(arena, objects,
-                    (S3Object){
-                        .key = str_copy(arena, xml_text(&events, i, end, S("Key"))),
-                        .size = size,
-                        .etag = str_copy(arena, strip_quotes(xml_text(&events, i, end, S("ETag")))),
-                        .last_modified_ns = parse_iso8601(xml_text(&events, i, end, S("LastModified"))),
-                        .content_type = S(""),
-                    });
-        i = end;
-    }
-    bool truncated = str_equal(xml_text(&events, 0, events.count, S("IsTruncated")), S("true"));
-    *token = truncated ? xml_text(&events, 0, events.count, S("NextContinuationToken")) : S("");
-    if (truncated && token->len == 0) {
-        return err_set(err, ERR_NETWORK, "s3: list: a truncated page without NextContinuationToken");
-    }
-    return ERR_OK;
-}
-
 Error s3_list(S3Client *client, Cancel *cancel, Arena *arena, String prefix, S3ObjectList *objects, Err *err)
 {
     *objects = (S3ObjectList){ 0 };
-    // Each page's response lives only until the next is fetched; the objects go to the caller's arena.
+    // Each page lives only until the next is fetched; its objects are copied to the caller's arena.
     Arena *pages[2] = { arena_create(0), arena_create(0) };
-    String token = S("");
+    S3ListOptions options = { .prefix = prefix };
     Error e = ERR_OK;
-    for (size_t n = 0; e == ERR_OK; n++) {
+    for (size_t n = 0;; n++) {
         // The token comes from the previous page, so that one's arena lives until this request is built.
-        Arena *page = pages[n % 2];
-        arena_reset(page);
-        HttpHeader query[3] = { { S("list-type"), S("2") }, { S("prefix"), prefix } };
-        size_t query_count = 2;
-        if (token.len > 0) {
-            query[query_count++] = (HttpHeader){ S("continuation-token"), token };
-        }
-        S3Call request = { .method = S("GET"), .query = query, .query_count = query_count };
+        Arena *page_arena = pages[n % 2];
+        arena_reset(page_arena);
+        S3Request request = s3_list_request(page_arena, &options);
+        S3Call listing = { .method = request.method, .query = request.query, .query_count = request.query_count };
         HttpResponse response = { 0 };
-        e = call(client, cancel, page, &request, &response, err);
+        S3ListPage page = { 0 };
+        e = call(client, cancel, page_arena, &listing, &response, err);
         if (e == ERR_OK) {
-            e = list_page(arena, page, response.body, objects, &token, err);
+            e = s3_read_list(page_arena, response.body, &page, err);
         }
-        if (token.len == 0) {
+        for (size_t i = 0; i < page.objects.count; i++) {
+            S3Object object = page.objects.items[i];
+            object.key = str_copy(arena, object.key);
+            object.etag = str_copy(arena, object.etag);
+            objects->items = arena_grow(arena, objects->items, &objects->capacity, objects->count, sizeof(S3Object));
+            objects->items[objects->count++] = object;
+        }
+        options.continuation_token = page.next_token;
+        if (e != ERR_OK || page.next_token.len == 0) {
             break;
         }
     }
@@ -772,7 +641,7 @@ Error s3_create_bucket(S3Client *client, Cancel *cancel, Arena *arena, Err *err)
     if (e != ERR_OK || is_success(response.status)) {
         return e;
     }
-    if (str_equal(xml_find(arena, response.body, S("Code")), S("BucketAlreadyOwnedByYou"))) {
+    if (str_equal(s3_xml_find(arena, response.body, S("Code")), S("BucketAlreadyOwnedByYou"))) {
         return ERR_OK;
     }
     return fail_status(arena, &request, &response, err);

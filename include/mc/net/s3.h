@@ -47,13 +47,6 @@ typedef struct S3Config {
     int64_t stall_timeout_ms;
 } S3Config;
 
-// S3Metadata is user metadata, x-amz-meta-<name> on the wire. Names are
-// lowercase ASCII; S3 keeps them that way.
-typedef struct S3Metadata {
-    const HttpHeader *items;
-    size_t count;
-} S3Metadata;
-
 typedef struct S3PutOptions {
     S3Metadata metadata;
     // content_type is stored with the object; empty leaves it to the store.
@@ -61,25 +54,6 @@ typedef struct S3PutOptions {
     // storage_class such as STANDARD_IA or GLACIER_IR; empty is the bucket's default.
     String storage_class;
 } S3PutOptions;
-
-// S3Object describes a stored object. s3_list fills the key, size, etag and
-// last_modified_ns; s3_head and s3_get also the content type and metadata.
-typedef struct S3Object {
-    String key;
-    int64_t size;
-    // etag is without its quotes. It is the MD5 of the content only for a
-    // single-part upload without server-side encryption by KMS.
-    String etag;
-    int64_t last_modified_ns;
-    String content_type;
-    S3Metadata metadata;
-} S3Object;
-
-typedef struct S3ObjectList {
-    S3Object *items;
-    size_t count;
-    size_t capacity;
-} S3ObjectList;
 
 // s3_metadata_get finds the user metadata called name, ignoring ASCII case.
 bool s3_metadata_get(const S3Object *object, String name, String *value);
